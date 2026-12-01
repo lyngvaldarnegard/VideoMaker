@@ -38,8 +38,15 @@ Two video types, one upload per day:
      (license and artist go into the video description).
    - Footage: Pexels/Pixabay clips matching the country (landscape,
      nature, aerial, city).
-   - Queue: `Anthems/ANTHEM_QUEUE.json` in Drive; Nordic countries
-     first, then interleaved. Max one video per day (Oslo date).
+   - Queue: `Anthems/ANTHEM_QUEUE.json` in Drive; countries in GDP
+     order, largest economy first (World Bank nominal;
+     `worker/integrations/gdp_order.py`), famous songs interleaved one
+     per three anthems, historic/no-data states alphabetical at the
+     tail. Max one video per day (Oslo date).
+   - Playlist: every anthem/song video is added to a per-country
+     YouTube playlist (find-or-create, public). Best effort: if the
+     YouTube token lacks the `youtube.force-https` scope, the video
+     still uploads and the log records `youtube_playlist_error`.
    - Same deliverable order: MP4 to Drive `Anthems/` first, then
      YouTube best-effort, then `ANTHEM_RENDER - <Title>.json` log.
 
@@ -84,7 +91,7 @@ baroque, chiptune).
 |--------------------|----------------------|--------------------------------------------|
 | `gdrive_sa_json`    | `GDRIVE_SA_JSON`     | Google service-account JSON, Drive scope. Share the album folder tree with the SA email. Reads only. |
 | `drive_refresh_token` | `DRIVE_REFRESH_TOKEN` | OAuth refresh token as the human user, drive scope. ALL writes go through this (Google blocks SA-owned files). |
-| `youtube_refresh_token` | `YOUTUBE_REFRESH_TOKEN` | OAuth refresh token of the channel owner (youtube.upload scope). |
+| `youtube_refresh_token` | `YOUTUBE_REFRESH_TOKEN` | OAuth refresh token of the channel owner (youtube.upload scope). For per-country playlists, re-consent with youtube.upload + youtube.force-https and update this secret. |
 | `youtube_client_id` | `YOUTUBE_CLIENT_ID`  | OAuth client ID.                           |
 | `youtube_client_secret` | `YOUTUBE_CLIENT_SECRET` | OAuth client secret.                |
 | `pexels_api_key`    | `PEXELS_API_KEY`     | Free Pexels API key (pexels.com/api). Optional: Pexels has paused new key issuance; used only if you already hold a key. |
@@ -102,6 +109,6 @@ Dockerfile            python:3.12-slim + ffmpeg, CMD runs the worker
 requirements.txt      mistralai-workflows, pydantic, google-auth, requests
 worker/entrypoints/   worker entrypoint (SDK reads the injected SA token)
 worker/workflows/     render_album_video workflow + activities
-worker/integrations/  Drive, YouTube, Pexels, Pixabay, Wikidata, Commons clients
+worker/integrations/  Drive, YouTube, Pexels, Pixabay, Wikidata, Commons clients, GDP order
 worker/rendering/     footage pipeline, ffmpeg render, chapters, cover
 ```
