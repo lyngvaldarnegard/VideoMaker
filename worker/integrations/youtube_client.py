@@ -7,7 +7,7 @@ the whole render (the Drive copy is already safe by then).
 
 Playlists (Sigurd, 01.12.2026): every anthem/song video is added to
 a per-country playlist. Playlist management needs the
-youtube.force-https scope; the upload path stays on youtube.upload
+youtube.force-ssl scope; the upload path stays on youtube.upload
 alone, so a token without the playlist scope still uploads fine and
 only the playlist add is reported as failed (re-consent fixes it).
 """
@@ -19,7 +19,7 @@ from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import AuthorizedSession
 
 YT_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
-PLAYLIST_SCOPE = "https://www.googleapis.com/auth/youtube.force-https"
+PLAYLIST_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
 UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
 PLAYLISTS_URL = "https://www.googleapis.com/youtube/v3/playlists"
 PLAYLIST_ITEMS_URL = "https://www.googleapis.com/youtube/v3/playlistItems"
@@ -157,7 +157,7 @@ class YouTubeUploader:
         except RefreshError as exc:
             raise PlaylistScopeMissing(
                 "the YouTube refresh token must be re-consented with "
-                "the youtube.force-https scope (%s)" % exc
+                "the youtube.force-ssl scope (%s)" % exc
             )
         if r.status_code in (200, 201):
             return r.json()
@@ -173,7 +173,7 @@ class YouTubeUploader:
             raise PlaylistScopeMissing(
                 "playlist call failed (%s %s): the YouTube refresh "
                 "token must be re-consented with the "
-                "youtube.force-https scope" % (r.status_code, reason)
+                "youtube.force-ssl scope" % (r.status_code, reason)
             )
         raise YouTubeError(
             "playlist call failed: %s %s" % (r.status_code, r.text[:400])
@@ -229,7 +229,7 @@ class YouTubeUploader:
 
     def set_thumbnail(self, video_id, image_path):
         """Set a custom thumbnail (Sigurd, 01.12.2026: images are wanted
-        as thumbnails). Same youtube.force-https scope as playlists, so
+        as thumbnails). Same youtube.force-ssl scope as playlists, so
         the same re-consent covers both. The channel must also be
         allowed custom thumbnails; failures stay best-effort and are
         logged by the caller.
@@ -259,7 +259,7 @@ class YouTubeUploader:
         except RefreshError as exc:
             raise PlaylistScopeMissing(
                 "the YouTube refresh token must be re-consented with "
-                "the youtube.force-https scope (%s)" % exc
+                "the youtube.force-ssl scope (%s)" % exc
             )
         if r.status_code in (200, 201):
             return True
@@ -275,7 +275,7 @@ class YouTubeUploader:
             raise PlaylistScopeMissing(
                 "thumbnail call failed (%s %s): the YouTube refresh "
                 "token must be re-consented with the "
-                "youtube.force-https scope" % (r.status_code, reason)
+                "youtube.force-ssl scope" % (r.status_code, reason)
             )
         raise YouTubeError(
             "thumbnail call failed: %s %s" % (r.status_code, r.text[:400])
