@@ -13,21 +13,16 @@ Deliverable order per binding spec: MP4 -> Drive album folder FIRST
 (quota-independent archive), then YouTube (best effort, retried on
 later runs). Chapters in the description, first at 0:00:00. No
 watermark: only our own assets enter the encode.
+
+NOTE: this module is loaded inside the workflow sandbox. Every import
+that touches the outside world (requests, google, subprocess, file
+I/O) happens INSIDE the activity implementations, never at module top.
 """
 import asyncio
-import json
-import os
-import tempfile
 from datetime import timedelta
 
 from pydantic import BaseModel
 from mistralai.workflows import workflow, activity
-
-from worker.integrations import drive_client
-from worker.integrations import youtube_client
-from worker.rendering import chapters as chap
-from worker.rendering import cover
-from worker.rendering import video
 
 THEME_LABELS = {
     "lofi": "Lo-Fi",
@@ -90,10 +85,12 @@ def _ordered(wavs, marker):
 
 
 def _track_title(file_name):
+    import os
     return os.path.splitext(file_name)[0]
 
 
 def _build_metadata(album_name, theme, marker, chap_data, total_seconds):
+    from worker.rendering import chapters as chap
     hours = total_seconds / 3600.0
     theme_label = THEME_LABELS.get(theme, "Chill")
     length_txt = ("%d hours" % round(hours)) if hours >= 2 else ("1 hour+" if hours >= 1 else "%d minutes" % max(1, round(total_seconds / 60.0)))
@@ -125,6 +122,14 @@ def _build_metadata(album_name, theme, marker, chap_data, total_seconds):
 
 def _render_one(album_folder_id, test_seconds, drive, uploader=None):
     """Full pipeline for one album folder. Returns the render log dict."""
+    import os
+    import tempfile
+    from worker.integrations import drive_client
+    from worker.integrations import youtube_client
+    from worker.rendering import chapters as chap
+    from worker.rendering import cover
+    from worker.rendering import video
+
     children = drive.list_children(album_folder_id)
     marker_file = _by_name(children, drive_client.RENDER_MARKER)
     if not marker_file:
@@ -226,6 +231,13 @@ def _render_one(album_folder_id, test_seconds, drive, uploader=None):
 
 
 def _selftest_impl():
+    import os
+    import tempfile
+    from worker.integrations import youtube_client
+    from worker.rendering import chapters as chap
+    from worker.rendering import cover
+    from worker.rendering import video
+
     workdir = tempfile.mkdtemp(prefix="selftest-")
     wav = video.make_test_wav(os.path.join(workdir, "tone.wav"), seconds=30)
     cover_png = cover.write_gradient_png(
@@ -248,6 +260,8 @@ def _selftest_impl():
 
 
 def _scan_impl(root_folder_id):
+    from worker.integrations import drive_client
+    from worker.integrations import youtube_client
     drive = drive_client.DriveClient()
     uploader = youtube_client.YouTubeUploader() if youtube_client.credentials_available() else None
     to_render = []
@@ -284,6 +298,10 @@ def _scan_impl(root_folder_id):
 
 
 def _yt_retry_impl(job):
+    import os
+    import tempfile
+    from worker.integrations import drive_client
+    from worker.integrations import youtube_client
     drive = drive_client.DriveClient()
     uploader = youtube_client.YouTubeUploader()
     workdir = tempfile.mkdtemp(prefix="yt-retry-")
@@ -317,6 +335,8 @@ async def scan_activity(root_folder_id: str) -> dict:
 @activity(start_to_close_timeout=timedelta(hours=4), retry_policy_max_attempts=2)
 async def render_album_activity(album_folder_id: str, test_seconds: int = 0) -> dict:
     def impl():
+        from worker.integrations import drive_client
+        from worker.integrations import youtube_client
         drive = drive_client.DriveClient()
         uploader = None
         if not test_seconds and youtube_client.credentials_available():
