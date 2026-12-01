@@ -943,7 +943,7 @@ async def anthem_activity(root_folder_id: str, country: str = "", test_seconds: 
 
 # ----------------------------------------------------------------- workflow
 
-@workflow.define(name="render_album_video")
+@workflow.define(name="render_album_video", execution_timeout=timedelta(hours=6))
 class RenderAlbumVideo:
     @workflow.entrypoint
     async def run(self, params: RenderParams) -> dict:
