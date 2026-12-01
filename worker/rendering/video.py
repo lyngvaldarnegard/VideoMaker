@@ -14,10 +14,19 @@ def _concat_list(wav_paths, list_path):
 
 
 def render_album_video(wav_paths, cover_png, out_path, test_seconds=None,
-                       audio_bitrate="160k", fps=2):
-    """Concat the WAVs, loop the cover for the whole duration, encode MP4."""
+                       audio_bitrate="160k", fps=2, duration=None):
+    """Concat the WAVs, loop the cover for the whole duration, encode MP4.
+
+    `duration` (seconds) caps the output explicitly. -shortest alone
+    overshoots with -loop 1 (trailing video-only segment), which would
+    break chapter alignment, so an explicit -t is BINDING.
+    test_seconds, when set, overrides duration.
+    """
     list_path = out_path + ".concat.txt"
     _concat_list(wav_paths, list_path)
+
+    if test_seconds:
+        duration = float(test_seconds)
 
     cmd = [
         "ffmpeg", "-y",
@@ -29,8 +38,8 @@ def render_album_video(wav_paths, cover_png, out_path, test_seconds=None,
         "-c:a", "aac", "-b:a", audio_bitrate, "-ar", "44100",
         "-shortest", "-movflags", "+faststart",
     ]
-    if test_seconds:
-        cmd += ["-t", str(int(test_seconds))]
+    if duration:
+        cmd += ["-t", "%.3f" % float(duration)]
     cmd.append(out_path)
 
     proc = subprocess.run(cmd, capture_output=True, text=True)
