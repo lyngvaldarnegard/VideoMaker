@@ -884,16 +884,43 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                 "country": country_name}
 
     workdir = tempfile.mkdtemp(prefix="anthem-")
+    # Audio override (02.12): a Drive file "<Country> - audio.<ext>" in the
+    # Anthems folder replaces the Commons fetch (Wikimedia 429 workaround).
+    override_audio = None
     try:
-        audio_info = commons_client.get_audio_info(target["audio_file"])
+        aprefix = (country_name + " - audio.").lower()
+        for f in drive.list_children(anthems_id):
+            low = (f.get("name") or "").lower()
+            if low.startswith(aprefix) and not low.endswith(".json"):
+                override_audio = f
+                break
+    except Exception:
+        override_audio = None
+    if override_audio is not None and not test_seconds:
+        audio_info = {
+            "artist": "archived PD recording (see render log)",
+            "license": "Public domain",
+            "mime": "audio/aac",
+            "url": None,
+            "duration_seconds": None,
+        }
         audio_dest = os.path.join(
-            workdir, "anthem_audio%s" % _ext_for_mime(audio_info.get("mime")))
-        commons_client.download(audio_info["url"], audio_dest)
-    except Exception as exc:  # noqa: BLE001 - skip, keep the queue moving
-        return {"skipped": True,
-                "reason": "audio fetch failed: %s" % exc,
-                "country": country_name,
-                "key": target["key"]}
+            workdir, "anthem_audio" + os.path.splitext(override_audio["name"])[1])
+        drive.download_file(override_audio["id"], audio_dest,
+                            size_hint=override_audio.get("size"))
+        audio_source = "drive override (%s)" % override_audio.get("name")
+    else:
+        try:
+            audio_info = commons_client.get_audio_info(target["audio_file"])
+            audio_dest = os.path.join(
+                workdir, "anthem_audio%s" % _ext_for_mime(audio_info.get("mime")))
+            commons_client.download(audio_info["url"], audio_dest)
+            audio_source = "commons"
+        except Exception as exc:  # noqa: BLE001 - skip, keep the queue moving
+            return {"skipped": True,
+                    "reason": "audio fetch failed: %s" % exc,
+                    "country": country_name,
+                    "key": target["key"]}
 
     audio_seconds = probe_duration_seconds(audio_dest) \
         or audio_info.get("duration_seconds") or 0
@@ -978,6 +1005,7 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
         "title": target["title"],
         "country": country_name,
         "audio_file": target["audio_file"],
+  "audio_source": audio_source,
         "audio_artist": audio_info.get("artist"),
         "audio_license": audio_info.get("license"),
         "audio_seconds": audio_seconds,
