@@ -31,6 +31,24 @@ from datetime import timedelta
 from pydantic import BaseModel
 from mistralai.workflows import workflow, activity
 
+try:
+    from mistralai.workflows import activity_heartbeat
+except ImportError:  # pragma: no cover - older SDK: progress events off
+    activity_heartbeat = None
+
+
+def _hb(info):
+    """Best-effort progress heartbeat (CUSTOM_TASK_IN_PROGRESS events).
+
+    Never raises: a failed heartbeat must not abort a render.
+    """
+    if activity_heartbeat is None:
+        return
+    try:
+        activity_heartbeat(info)
+    except Exception:
+        pass
+
 THEME_LABELS = {
     "lofi": "Lo-Fi",
     "ambient": "Ambient",
@@ -435,7 +453,8 @@ def _anthem_metadata(target, audio_info):
     return {"title": title, "description": "\n".join(lines), "tags": tags}
 
 
-def _render_one(album_folder_id, test_seconds, drive, uploader=None):
+def _render_one(album_folder_id, test_seconds, drive, uploader=None,
+                progress=None):
     """Full pipeline for one album folder. Returns the render log dict."""
     import os
     import tempfile
@@ -488,6 +507,8 @@ def _render_one(album_folder_id, test_seconds, drive, uploader=None):
         drive.download_file(w["id"], dest, size_hint=w.get("size"))
         wav_paths.append(dest)
         tracks.append((_track_title(w["name"]), chap.wav_duration_seconds(dest)))
+        if progress:
+            progress({"stage": "download_wavs", "done": i, "total": len(wavs)})
 
     chap_data = chap.build_chapters(tracks)
 
@@ -510,14 +531,22 @@ def _render_one(album_folder_id, test_seconds, drive, uploader=None):
             provider, footage_provider = _footage_provider()
             queries = THEME_FOOTAGE_QUERIES.get(theme) or THEME_FOOTAGE_QUERIES["default"]
             target = min(float(chap_data["total_seconds"]), 900.0)
+            if progress:
+                progress({"stage": "collect_footage",
+                          "target_seconds": round(target, 1)})
             clips = footage_mod.collect_clips(
                 provider, queries, os.path.join(workdir, "raw"), target)
+            if progress:
+                progress({"stage": "build_reel", "clips": len(clips)})
             reel = footage_mod.build_reel(
                 [c["path"] for c in clips], os.path.join(workdir, "reel.mp4"))
             out_path = os.path.join(workdir, "album.mp4")
             footage_mod.render_footage_video(
                 reel, wav_paths, out_path,
                 duration=chap_data["total_seconds"],
+                progress=(lambda info: progress(
+                    dict(info, stage="render"))
+                ) if progress else None,
             )
             visual = "footage"
             clips_meta = [
@@ -561,6 +590,8 @@ def _render_one(album_folder_id, test_seconds, drive, uploader=None):
     writer = drive_client.DriveWriter()
 
     # 1) Drive archive — always first, quota-independent deliverable
+    if progress:
+        progress({"stage": "upload_drive"})
     up = writer.upload_resumable(
         album_folder_id,
         "%s (Full Album).mp4" % album_name,
@@ -574,6 +605,8 @@ def _render_one(album_folder_id, test_seconds, drive, uploader=None):
     # 2) YouTube — best effort; retried by scan on later runs
     if uploader is not None:
         try:
+            if progress:
+                progress({"stage": "upload_youtube"})
             res = uploader.upload_video(
                 out_path, meta["title"], meta["description"], meta["tags"]
             )
@@ -602,7 +635,7 @@ def _render_one(album_folder_id, test_seconds, drive, uploader=None):
     return log
 
 
-def _anthem_impl(root_folder_id, country, test_seconds):
+def _anthem_impl(root_folder_id, country, test_seconds, progress=None):
     """Render one national anthem video. Returns the render log dict."""
     import os
     import tempfile
@@ -694,9 +727,14 @@ def _anthem_impl(root_folder_id, country, test_seconds):
             "%s aerial" % country_name,
             "%s city" % country_name,
         ]
+        if progress:
+            progress({"stage": "collect_footage",
+                      "country": country_name})
         clips = footage_mod.collect_clips(
             provider, queries, os.path.join(workdir, "raw"),
             max(float(audio_seconds), 60.0))
+        if progress:
+            progress({"stage": "build_reel", "clips": len(clips)})
         reel = footage_mod.build_reel(
             [c["path"] for c in clips], os.path.join(workdir, "reel.mp4"))
         out_path = os.path.join(workdir, "anthem.mp4")
@@ -704,6 +742,9 @@ def _anthem_impl(root_folder_id, country, test_seconds):
             reel, [audio_dest], out_path,
             duration=audio_seconds,
             test_seconds=test_seconds or None,
+            progress=(lambda info: progress(
+                dict(info, stage="render"))
+            ) if progress else None,
         )
     except Exception as exc:  # noqa: BLE001 - skip, never still-fallback
         return {"skipped": True,
@@ -740,6 +781,8 @@ def _anthem_impl(root_folder_id, country, test_seconds):
         mp4_name = "%s - %s.mp4" % (target["title"], country_name)
     else:
         mp4_name = "National Anthem of %s.mp4" % country_name
+    if progress:
+        progress({"stage": "upload_drive", "country": country_name})
     up = drive.upload_resumable(anthems_id, mp4_name, out_path, "video/mp4")
     log["drive_file_id"] = up["id"]
     log["drive_file_name"] = up.get("name")
@@ -747,6 +790,9 @@ def _anthem_impl(root_folder_id, country, test_seconds):
 
     if youtube_client.credentials_available():
         try:
+            if progress:
+                progress({"stage": "upload_youtube",
+                          "country": country_name})
             uploader = youtube_client.YouTubeUploader()
             res = uploader.upload_video(
                 out_path, meta["title"], meta["description"], meta["tags"])
@@ -927,7 +973,8 @@ async def render_album_activity(album_folder_id: str, test_seconds: int = 0) -> 
         uploader = None
         if not test_seconds and youtube_client.credentials_available():
             uploader = youtube_client.YouTubeUploader()
-        return _render_one(album_folder_id, test_seconds, drive, uploader)
+        return _render_one(album_folder_id, test_seconds, drive, uploader,
+                           progress=_hb)
     return await asyncio.to_thread(impl)
 
 
@@ -938,7 +985,7 @@ async def youtube_retry_activity(job: dict) -> dict:
 
 @activity(start_to_close_timeout=timedelta(minutes=30), retry_policy_max_attempts=2)
 async def anthem_activity(root_folder_id: str, country: str = "", test_seconds: int = 0) -> dict:
-    return await asyncio.to_thread(_anthem_impl, root_folder_id, country, test_seconds)
+    return await asyncio.to_thread(_anthem_impl, root_folder_id, country, test_seconds, progress=_hb)
 
 
 # ----------------------------------------------------------------- workflow

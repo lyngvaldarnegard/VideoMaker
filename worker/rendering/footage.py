@@ -22,6 +22,68 @@ def _run(cmd):
         )
 
 
+def _run_with_progress(cmd, total_seconds, progress, min_interval=15.0):
+    """Run ffmpeg with -progress pipe:1 and report encode progress.
+
+    `cmd` ends with the output path; -progress/-nostats are inserted
+    before it. Calls progress({"seconds_done", "total_seconds",
+    "percent"}) at most once per min_interval. Errors inside progress
+    never abort the encode.
+    """
+    import time as _time
+
+    full = list(cmd)
+    out = full.pop()
+    full += ["-progress", "pipe:1", "-nostats", out]
+    proc = subprocess.Popen(
+        full, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    last = 0.0
+    seconds_done = 0.0
+    try:
+        for line in proc.stdout:
+            line = line.strip()
+            if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+                # out_time_ms is microseconds too in several ffmpeg versions
+                try:
+                    seconds_done = int(line.split("=", 1)[1]) / 1_000_000.0
+                except ValueError:
+                    continue
+            elif line.startswith("out_time="):
+                parts = line.split("=", 1)[1].split(":")
+                try:
+                    seconds_done = (
+                        int(parts[0]) * 3600 + int(parts[1]) * 60
+                        + float(parts[2])
+                    )
+                except (ValueError, IndexError):
+                    continue
+            else:
+                continue
+            now = _time.monotonic()
+            if progress and now - last >= min_interval:
+                last = now
+                try:
+                    progress({
+                        "seconds_done": round(seconds_done, 1),
+                        "total_seconds": round(float(total_seconds), 1),
+                        "percent": round(
+                            100.0 * seconds_done / float(total_seconds), 1
+                        ) if total_seconds else None,
+                    })
+                except Exception:
+                    pass
+        _, err = proc.communicate()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "ffmpeg failed (rc=%d): %s" % (proc.returncode, (err or "")[-2000:])
+        )
+
+
 def normalize_clip(src, dest, max_seconds=MAX_CLIP_SECONDS):
     """Re-encode a clip to 1280x720@24fps, capped, faded, no audio."""
     from worker.rendering.video import probe_duration_seconds
@@ -72,8 +134,13 @@ def build_reel(clip_paths, reel_path):
 
 
 def render_footage_video(reel_path, audio_paths, out_path, duration,
-                         audio_bitrate="160k", test_seconds=None):
-    """Loop the reel over the full audio, encode the final MP4."""
+                         audio_bitrate="160k", test_seconds=None,
+                         progress=None):
+    """Loop the reel over the full audio, encode the final MP4.
+
+    progress (optional callable) receives encode progress dicts while
+    ffmpeg runs; see _run_with_progress.
+    """
     from worker.rendering.video import _concat_list
 
     if test_seconds:
@@ -93,7 +160,10 @@ def render_footage_video(reel_path, audio_paths, out_path, duration,
         "-movflags", "+faststart",
         out_path,
     ]
-    _run(cmd)
+    if progress:
+        _run_with_progress(cmd, float(duration), progress)
+    else:
+        _run(cmd)
     os.remove(list_path)
     return out_path
 
