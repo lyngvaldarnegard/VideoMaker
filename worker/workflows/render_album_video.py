@@ -696,8 +696,24 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None):
             return {"skipped": True, "reason": "all queue items rendered"}
 
     country_name = target["country"]
+
+    # ---- per-country custom footage (Sigurd, 01.12): a file named
+    # "<country> - footage.<ext>" in the Anthems folder overrides the
+    # stock-footage search for that country (e.g. "France - footage.webm",
+    # the 1907 PD phono-cinéthéâtre La Marseillaise film).
+    override_clip = None
+    try:
+        prefix = (country_name + " - footage.").lower()
+        for f in drive.list_children(anthems_id):
+            low = (f.get("name") or "").lower()
+            if low.startswith(prefix) and not low.endswith(".json"):
+                override_clip = f
+                break
+    except Exception:
+        override_clip = None
+
     provider, footage_provider = _footage_provider()
-    if not test_seconds and provider is None:
+    if not test_seconds and provider is None and override_clip is None:
         return {"skipped": True,
                 "reason": FOOTAGE_MISSING_REASON,
                 "country": country_name}
@@ -721,31 +737,61 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None):
                 "country": country_name}
 
     try:
-        queries = [
-            "%s landscape" % country_name,
-            "%s nature" % country_name,
-            "%s aerial" % country_name,
-            "%s city" % country_name,
-        ]
-        if progress:
-            progress({"stage": "collect_footage",
-                      "country": country_name})
-        clips = footage_mod.collect_clips(
-            provider, queries, os.path.join(workdir, "raw"),
-            max(float(audio_seconds), 60.0))
-        if progress:
-            progress({"stage": "build_reel", "clips": len(clips)})
-        reel = footage_mod.build_reel(
-            [c["path"] for c in clips], os.path.join(workdir, "reel.mp4"))
-        out_path = os.path.join(workdir, "anthem.mp4")
-        footage_mod.render_footage_video(
-            reel, [audio_dest], out_path,
-            duration=audio_seconds,
-            test_seconds=test_seconds or None,
-            progress=(lambda info: progress(
-                dict(info, stage="render"))
-            ) if progress else None,
-        )
+        if override_clip is not None and not test_seconds:
+            # custom footage: download, split into normalized chunks, reel
+            if progress:
+                progress({"stage": "custom_footage",
+                          "country": country_name})
+            src = os.path.join(workdir, "override_src")
+            drive.download_file(override_clip["id"], src,
+                               size_hint=override_clip.get("size"))
+            chunk_paths = footage_mod.split_clip(
+                src, os.path.join(workdir, "cut"))
+            if progress:
+                progress({"stage": "build_reel", "clips": len(chunk_paths)})
+            reel = footage_mod.build_reel(
+                chunk_paths, os.path.join(workdir, "reel.mp4"))
+            out_path = os.path.join(workdir, "anthem.mp4")
+            footage_mod.render_footage_video(
+                reel, [audio_dest], out_path,
+                duration=audio_seconds,
+                progress=(lambda info: progress(
+                    dict(info, stage="render"))
+                ) if progress else None,
+            )
+            footage_provider = "custom (%s)" % (override_clip.get("name") or "file")
+            clips = [{
+                "path": None,
+                "id": override_clip.get("name") or "custom footage",
+                "duration": probe_duration_seconds(src),
+                "user": "custom footage (see render log)",
+            }]
+        else:
+            queries = [
+                "%s landscape" % country_name,
+                "%s nature" % country_name,
+                "%s aerial" % country_name,
+                "%s city" % country_name,
+            ]
+            if progress:
+                progress({"stage": "collect_footage",
+                          "country": country_name})
+            clips = footage_mod.collect_clips(
+                provider, queries, os.path.join(workdir, "raw"),
+                max(float(audio_seconds), 60.0))
+            if progress:
+                progress({"stage": "build_reel", "clips": len(clips)})
+            reel = footage_mod.build_reel(
+                [c["path"] for c in clips], os.path.join(workdir, "reel.mp4"))
+            out_path = os.path.join(workdir, "anthem.mp4")
+            footage_mod.render_footage_video(
+                reel, [audio_dest], out_path,
+                duration=audio_seconds,
+                test_seconds=test_seconds or None,
+                progress=(lambda info: progress(
+                    dict(info, stage="render"))
+                ) if progress else None,
+            )
     except Exception as exc:  # noqa: BLE001 - skip, never still-fallback
         return {"skipped": True,
                 "reason": "footage pipeline failed: %s" % exc,

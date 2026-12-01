@@ -84,12 +84,18 @@ def _run_with_progress(cmd, total_seconds, progress, min_interval=15.0):
         )
 
 
-def normalize_clip(src, dest, max_seconds=MAX_CLIP_SECONDS):
-    """Re-encode a clip to 1280x720@24fps, capped, faded, no audio."""
+def normalize_clip(src, dest, max_seconds=MAX_CLIP_SECONDS, start=0.0):
+    """Re-encode a clip to 1280x720@24fps, capped, faded, no audio.
+
+    start > 0 seeks into the source first (input seek, fast).
+    """
     from worker.rendering.video import probe_duration_seconds
 
     duration = probe_duration_seconds(src)
-    use = min(duration, max_seconds)
+    use = min(duration - start, max_seconds)
+    if use <= 0:
+        raise ValueError("normalize_clip: empty range (start=%s, dur=%s)"
+                         % (start, duration))
     fade_out_start = max(0.0, use - FADE_SECONDS)
     vf = (
         "scale=%d:%d:force_original_aspect_ratio=increase,"
@@ -97,8 +103,10 @@ def normalize_clip(src, dest, max_seconds=MAX_CLIP_SECONDS):
         "fade=t=in:st=0:d=%.2f,fade=t=out:st=%.2f:d=%.2f"
         % (WIDTH, HEIGHT, WIDTH, HEIGHT, FADE_SECONDS, fade_out_start, FADE_SECONDS)
     )
-    _run([
-        "ffmpeg", "-y",
+    cmd = ["ffmpeg", "-y"]
+    if start > 0:
+        cmd += ["-ss", "%.3f" % start]
+    cmd += [
         "-t", "%.3f" % use,
         "-i", src,
         "-vf", vf,
@@ -106,8 +114,34 @@ def normalize_clip(src, dest, max_seconds=MAX_CLIP_SECONDS):
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
         "-pix_fmt", "yuv420p", "-r", str(FPS),
         dest,
-    ])
+    ]
+    _run(cmd)
     return dest
+
+
+def split_clip(src, workdir, max_seconds=MAX_CLIP_SECONDS, max_chunks=24):
+    """Split a long clip into consecutive normalized chunks.
+
+    Used for per-country custom footage (e.g. a full historical film
+    longer than MAX_CLIP_SECONDS): every chunk is normalized like a
+    stock clip, then concatenated by build_reel.
+    """
+    from worker.rendering.video import probe_duration_seconds
+
+    os.makedirs(workdir, exist_ok=True)
+    total = probe_duration_seconds(src)
+    chunks = []
+    start = 0.0
+    i = 1
+    while start < total - 0.5 and len(chunks) < max_chunks:
+        dest = os.path.join(workdir, "clip_%03d.mp4" % i)
+        normalize_clip(src, dest, max_seconds=max_seconds, start=start)
+        chunks.append(dest)
+        start += max_seconds
+        i += 1
+    if not chunks:
+        raise ValueError("split_clip: source too short (%.1fs)" % total)
+    return chunks
 
 
 def build_reel(clip_paths, reel_path):
