@@ -310,6 +310,16 @@ FOOTAGE_MISSING_REASON = (
     "bound to deployment"
 )
 
+# Unverified-channel upload cap (Sigurd, 01.12): the EE Music account is
+# not phone-verified yet, so YouTube rejects uploads longer than 15
+# minutes ("Video too long"). SHORT videos publish daily as before;
+# LONG videos are still rendered and archived to Drive but their
+# YouTube upload is paused until the channel is verified at
+# https://www.youtube.com/verify. Remove or raise this constant after
+# verification; the scan's retry path then uploads parked videos from
+# their Drive MP4s automatically.
+MAX_YT_UPLOAD_SECONDS = 840.0
+
 
 def _read_or_create(drive, folder_id, name, default):
     children = drive.list_children(folder_id)
@@ -603,7 +613,17 @@ def _render_one(album_folder_id, test_seconds, drive, uploader=None,
     log["youtube_uploaded"] = False
 
     # 2) YouTube — best effort; retried by scan on later runs
-    if uploader is not None:
+    if uploader is not None and rendered_seconds > MAX_YT_UPLOAD_SECONDS:
+        # paused (Sigurd, 01.12): too long for the unverified channel
+        if progress:
+            progress({"stage": "upload_paused_too_long",
+                      "seconds": round(rendered_seconds)})
+        log["youtube_error"] = (
+            "paused: video too long for unverified channel "
+            "(%.0fs > %.0fs cap); archives to Drive, uploads after "
+            "verification" % (rendered_seconds, MAX_YT_UPLOAD_SECONDS)
+        )
+    elif uploader is not None:
         try:
             if progress:
                 progress({"stage": "upload_youtube"})
@@ -835,36 +855,43 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None):
     log["youtube_uploaded"] = False
 
     if youtube_client.credentials_available():
-        try:
-            if progress:
-                progress({"stage": "upload_youtube",
-                          "country": country_name})
-            uploader = youtube_client.YouTubeUploader()
-            res = uploader.upload_video(
-                out_path, meta["title"], meta["description"], meta["tags"])
-            log["youtube_uploaded"] = True
-            log["youtube_video_id"] = res.get("id")
-            # per-country playlist (Sigurd, 01.12.2026): find or create
-            # the playlist named after the country, add the video
+        if float(audio_seconds or 0) > MAX_YT_UPLOAD_SECONDS:
+            # paused (Sigurd, 01.12): too long for the unverified channel
+            log["youtube_error"] = (
+                "paused: video too long for unverified channel "
+                "(%.0fs > %.0fs cap)" % (audio_seconds, MAX_YT_UPLOAD_SECONDS)
+            )
+        else:
             try:
-                playlist_id = uploader.ensure_playlist(country_name)
-                uploader.add_to_playlist(playlist_id, res.get("id"))
-                log["youtube_playlist_id"] = playlist_id
-            except Exception as exc:  # noqa: BLE001 - best effort, logged
-                log["youtube_playlist_error"] = (
-                    youtube_client.describe_playlist_error(exc))
-            # custom thumbnail (Sigurd, 01.12.2026): deterministic
-            # per-country gradient — best effort
-            try:
-                thumb, source = _write_thumbnail(
-                    workdir, country_name, "default")
-                uploader.set_thumbnail(res.get("id"), thumb)
-                log["youtube_thumbnail"] = source
-            except Exception as exc:  # noqa: BLE001 - logged, not fatal
-                log["youtube_thumbnail_error"] = (
-                    youtube_client.describe_thumbnail_error(exc))
-        except Exception as exc:  # noqa: BLE001 - recorded, retried manually
-            log["youtube_error"] = youtube_client.describe_error(exc)
+                if progress:
+                    progress({"stage": "upload_youtube",
+                              "country": country_name})
+                uploader = youtube_client.YouTubeUploader()
+                res = uploader.upload_video(
+                    out_path, meta["title"], meta["description"], meta["tags"])
+                log["youtube_uploaded"] = True
+                log["youtube_video_id"] = res.get("id")
+                # per-country playlist (Sigurd, 01.12.2026): find or create
+                # the playlist named after the country, add the video
+                try:
+                    playlist_id = uploader.ensure_playlist(country_name)
+                    uploader.add_to_playlist(playlist_id, res.get("id"))
+                    log["youtube_playlist_id"] = playlist_id
+                except Exception as exc:  # noqa: BLE001 - best effort, logged
+                    log["youtube_playlist_error"] = (
+                        youtube_client.describe_playlist_error(exc))
+                # custom thumbnail (Sigurd, 01.12.2026): deterministic
+                # per-country gradient — best effort
+                try:
+                    thumb, source = _write_thumbnail(
+                        workdir, country_name, "default")
+                    uploader.set_thumbnail(res.get("id"), thumb)
+                    log["youtube_thumbnail"] = source
+                except Exception as exc:  # noqa: BLE001 - logged, not fatal
+                    log["youtube_thumbnail_error"] = (
+                        youtube_client.describe_thumbnail_error(exc))
+            except Exception as exc:  # noqa: BLE001 - recorded, retried manually
+                log["youtube_error"] = youtube_client.describe_error(exc)
     else:
         log["youtube_error"] = "no YouTube credentials bound to deployment"
 
@@ -941,8 +968,12 @@ def _scan_impl(root_folder_id):
         elif log_file and mp4s and uploader is not None:
             info = drive.read_json(log_file["id"])
             if not info.get("youtube_uploaded"):
-                mp4 = mp4s[0]
-                to_upload.append({
+                dur = float(info.get("rendered_seconds") or 0)
+                if dur > MAX_YT_UPLOAD_SECONDS:
+                    pass  # parked: too long until the channel is verified
+                else:
+                    mp4 = mp4s[0]
+                    to_upload.append({
                     "folder_id": folder_id,
                     "folder_name": folder_name,
                     "mp4_file_id": mp4["id"],
