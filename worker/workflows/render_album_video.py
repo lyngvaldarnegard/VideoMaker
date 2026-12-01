@@ -93,12 +93,67 @@ ANTHEM_LOG_PREFIX = "ANTHEM_RENDER - "
 ANTHEM_ORDER_HEAD = ["Norway", "Denmark", "Sweden", "Finland", "Iceland"]
 ANTHEM_CATALOG_MAX_AGE_SECONDS = 7 * 86400
 
+# Famous patriotic/folk songs (PD compositions, freely licensed
+# recordings verified on Commons 01.12.2026). Interleaved into the
+# daily queue: one song per three sovereign-state anthems after the
+# Nordic five. Done-keys carry a "song: " prefix.
+FAMOUS_SONGS = [
+    {
+        "key": "Battle Hymn of the Republic",
+        "country": "United States",
+        "subtitle": "American patriotic song",
+        "audio_file": "File:Battle Hymn of the Republic (USAFB).ogg",
+    },
+    {
+        "key": "Rule, Britannia!",
+        "country": "United Kingdom",
+        "subtitle": "British patriotic song",
+        "audio_file": "File:'Rule, Britannia!' (United States Army Strings).oga",
+    },
+    {
+        "key": "Waltzing Matilda",
+        "country": "Australia",
+        "subtitle": "Australian bush ballad",
+        "audio_file": "File:Marie-Cowans-Waltzing-Matilda-Wiki.flac",
+    },
+    {
+        "key": "Auld Lang Syne",
+        "country": "Scotland",
+        "subtitle": "Scottish folk song",
+        "audio_file": "File:Auld Lang Syne - U.S. Army Band.ogg",
+    },
+    {
+        "key": "Amazing Grace",
+        "country": "United States",
+        "subtitle": "Christian hymn",
+        "audio_file": "File:Amazing Grace - Concert Band - United States Air Force Reserve Band.mp3",
+    },
+    {
+        "key": "Danny Boy",
+        "country": "Ireland",
+        "subtitle": "Irish ballad",
+        "audio_file": "File:Londonderry Air.ogg",
+    },
+    {
+        "key": "Greensleeves",
+        "country": "England",
+        "subtitle": "English folk song",
+        "audio_file": "File:Greensleeves.ogg",
+    },
+    {
+        "key": "Kalinka",
+        "country": "Russia",
+        "subtitle": "Russian folk song",
+        "audio_file": "File:Kalinka.ogg",
+    },
+]
+
 
 class RenderParams(BaseModel):
     mode: str = "scan"              # selftest | scan | render_album | anthem
     root_folder_id: str = ""        # AI Music root, for scan and anthem
     album_folder_id: str = ""       # explicit album, for render_album
-    country: str = ""               # explicit country, for anthem ("" = next in queue)
+    country: str = ""               # explicit country or song, for anthem ("" = next in queue)
     max_albums: int = 1
     test_seconds: int = 0           # > 0: truncate render, skip all uploads
 
@@ -262,24 +317,36 @@ def _build_metadata(album_name, theme, marker, chap_data, total_seconds):
     }
 
 
-def _anthem_metadata(country, anthem_name, audio_info):
-    title = "National Anthem of %s | %s" % (country, anthem_name)
+def _anthem_metadata(target, audio_info):
     music_credit = "Music: %s — %s (source: Wikimedia Commons)" % (
         audio_info.get("artist") or "unknown artist",
         audio_info.get("license") or "free license",
     )
+    country = target["country"]
+    if target.get("kind") == "song":
+        title = "%s | %s" % (target["title"], target["subtitle"])
+        intro = "%s — the famous %s of %s." % (
+            target["title"], target["subtitle"], country)
+        tags = [
+            target["title"].lower(), country.lower(),
+            "patriotic song", "folk song", "hymn",
+            "instrumental", "anthem",
+        ]
+    else:
+        title = "National Anthem of %s | %s" % (country, target["title"])
+        intro = "The national anthem of %s: %s." % (country, target["title"])
+        tags = [
+            "national anthem", country.lower(), target["title"].lower(),
+            "anthem", "hymn", "instrumental", "flag",
+            "%s national anthem" % country.lower(),
+        ]
     lines = [
-        "The national anthem of %s: %s." % (country, anthem_name),
+        intro,
         "",
         music_credit,
         "Video footage: real-world clips of %s via Pexels (free license)." % country,
         "",
         "Video by Essays Europa Music. Subscribe for national anthems and original music.",
-    ]
-    tags = [
-        "national anthem", country.lower(), anthem_name.lower(),
-        "anthem", "hymn", "instrumental", "flag",
-        "%s national anthem" % country.lower(),
     ]
     return {"title": title, "description": "\n".join(lines), "tags": tags}
 
@@ -468,26 +535,46 @@ def _anthem_impl(root_folder_id, country, test_seconds):
                     "reason": "anthem already rendered today (%s)" % today}
 
     catalog = _load_anthem_catalog(drive, anthems_id)
+    anthems = [
+        {"kind": "anthem", "key": c["country"], "title": c["anthem"],
+         "country": c["country"], "audio_file": c["audio_file"]}
+        for c in catalog
+    ]
+    songs = [
+        {"kind": "song", "key": "song: " + s["key"], "title": s["key"],
+         "country": s["country"], "subtitle": s["subtitle"],
+         "audio_file": s["audio_file"]}
+        for s in FAMOUS_SONGS
+    ]
     target = None
     if country:
-        by_lower = {c["country"].lower(): c for c in catalog}
-        target = by_lower.get(country.strip().lower())
+        q = country.strip().lower()
+        target = next((a for a in anthems if a["key"].lower() == q), None)
+        if target is None:
+            target = next((s for s in songs if s["title"].lower() == q), None)
         if target is None:
             return {"skipped": True,
                     "reason": "country not in anthem catalog: %s" % country}
     else:
-        order = list(ANTHEM_ORDER_HEAD)
-        order += sorted(
-            c["country"] for c in catalog if c["country"] not in order)
-        for name in order:
-            if name in done:
+        # Nordic five first, then famous songs interleaved one per
+        # three sovereign-state anthems, rest alphabetical
+        by_name = {a["key"]: a for a in anthems}
+        order = [by_name[h] for h in ANTHEM_ORDER_HEAD if h in by_name]
+        remaining = [a for a in anthems if a["key"] not in ANTHEM_ORDER_HEAD]
+        si = 0
+        for i, a in enumerate(remaining):
+            if i % 3 == 0 and si < len(songs):
+                order.append(songs[si])
+                si += 1
+            order.append(a)
+        order += songs[si:]
+        for item in order:
+            if item["key"] in done:
                 continue
-            cand = next((c for c in catalog if c["country"] == name), None)
-            if cand:
-                target = cand
-                break
+            target = item
+            break
         if target is None:
-            return {"skipped": True, "reason": "all catalog countries rendered"}
+            return {"skipped": True, "reason": "all queue items rendered"}
 
     country_name = target["country"]
     if not test_seconds and not pexels_client.credentials_available():
@@ -536,11 +623,12 @@ def _anthem_impl(root_folder_id, country, test_seconds):
                 "reason": "footage pipeline failed: %s" % exc,
                 "country": country_name}
 
-    meta = _anthem_metadata(country_name, target["anthem"], audio_info)
+    meta = _anthem_metadata(target, audio_info)
     log = {
-        "type": "anthem",
+        "type": target["kind"],
+        "key": target["key"],
+        "title": target["title"],
         "country": country_name,
-        "anthem": target["anthem"],
         "audio_file": target["audio_file"],
         "audio_artist": audio_info.get("artist"),
         "audio_license": audio_info.get("license"),
@@ -560,9 +648,11 @@ def _anthem_impl(root_folder_id, country, test_seconds):
         log["skipped_uploads"] = "test mode"
         return log
 
-    up = drive.upload_resumable(
-        anthems_id, "National Anthem of %s.mp4" % country_name,
-        out_path, "video/mp4")
+    if target["kind"] == "song":
+        mp4_name = "%s - %s.mp4" % (target["title"], country_name)
+    else:
+        mp4_name = "National Anthem of %s.mp4" % country_name
+    up = drive.upload_resumable(anthems_id, mp4_name, out_path, "video/mp4")
     log["drive_file_id"] = up["id"]
     log["drive_file_name"] = up.get("name")
     log["youtube_uploaded"] = False
@@ -580,11 +670,11 @@ def _anthem_impl(root_folder_id, country, test_seconds):
         log["youtube_error"] = "no YouTube credentials bound to deployment"
 
     log_file = drive.upload_json(
-        anthems_id, ANTHEM_LOG_PREFIX + country_name + ".json", log)
+        anthems_id, ANTHEM_LOG_PREFIX + target["title"] + ".json", log)
     log["render_log_id"] = log_file["id"]
 
     queue["done"] = done
-    queue["done"][country_name] = _oslo_today()
+    queue["done"][target["key"]] = _oslo_today()
     _write_json(drive, anthems_id, ANTHEM_QUEUE_FILE, queue, queue_fid)
     return log
 

@@ -24,19 +24,23 @@ Two video types, one upload per day:
      failure the render still succeeds; `scan` retries the upload on
      a later run.
 
-2. **National anthem videos** — when a scan produces no new album
-   video, the workflow renders the next anthem in the queue:
-   - Catalog: sovereign states with anthem audio, via one Wikidata
+2. **Anthem + famous-song videos** — when a scan produces no new album
+   video, the workflow renders the next item in the daily queue:
+   - Anthems: sovereign states with anthem audio, via one Wikidata
      SPARQL query (country → anthem → audio file), cached in Drive
      for 7 days.
+   - Famous patriotic/folk songs, interleaved one per three anthems:
+     Battle Hymn of the Republic, Rule Britannia!, Waltzing Matilda,
+     Auld Lang Syne, Amazing Grace, Danny Boy, Greensleeves, Kalinka
+     (public-domain / CC recordings from Wikimedia Commons, verified).
    - Audio: the freely licensed recording from Wikimedia Commons
      (license and artist go into the video description).
    - Footage: Pexels clips matching the country (landscape, nature,
      aerial, city).
    - Queue: `Anthems/ANTHEM_QUEUE.json` in Drive; Nordic countries
-     first, then alphabetical. Max one anthem per day (Oslo date).
+     first, then interleaved. Max one video per day (Oslo date).
    - Same deliverable order: MP4 to Drive `Anthems/` first, then
-     YouTube best-effort, then `ANTHEM_RENDER - <Country>.json` log.
+     YouTube best-effort, then `ANTHEM_RENDER - <Title>.json` log.
 
 **Binding rule:** every video is real moving footage. If footage is
 unavailable (no API key, no search results), the render is SKIPPED
@@ -66,7 +70,7 @@ baroque, chiptune).
 ```
 
 - `scan` — render marked albums, retry pending YouTube uploads; if
-  nothing was published this run, render the day's anthem.
+  nothing was published this run, render the day's anthem/song.
 - `render_album` — force one `album_folder_id` (marker optional).
 - `anthem` — render one `country` (or the next one in the queue).
 - `selftest` — ffmpeg/footage/chapters test, no Drive/YouTube/Pexels
@@ -77,14 +81,15 @@ baroque, chiptune).
 
 | Secret (lowercase)  | Env var              | Content                                    |
 |--------------------|----------------------|--------------------------------------------|
-| `gdrive_sa_json`    | `GDRIVE_SA_JSON`     | Google service-account JSON, Drive scope. Share the album folder tree with the SA email. |
+| `gdrive_sa_json`    | `GDRIVE_SA_JSON`     | Google service-account JSON, Drive scope. Share the album folder tree with the SA email. Reads only. |
+| `drive_refresh_token` | `DRIVE_REFRESH_TOKEN` | OAuth refresh token as the human user, drive scope. ALL writes go through this (Google blocks SA-owned files). |
 | `youtube_refresh_token` | `YOUTUBE_REFRESH_TOKEN` | OAuth refresh token of the channel owner (youtube.upload scope). |
 | `youtube_client_id` | `YOUTUBE_CLIENT_ID`  | OAuth client ID.                           |
 | `youtube_client_secret` | `YOUTUBE_CLIENT_SECRET` | OAuth client secret.                |
 | `pexels_api_key`    | `PEXELS_API_KEY`     | Free Pexels API key (pexels.com/api). Required for ALL video rendering. |
 
-Without `pexels_api_key`, `selftest` works and `scan` reports skips
-with a clear reason; no video is rendered.
+Without `pexels_api_key` and `drive_refresh_token`, `selftest` works
+and `scan` reports skips with a clear reason; no video is rendered.
 
 ## Layout
 
