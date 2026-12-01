@@ -1,18 +1,25 @@
 """Album-video pipeline for Essays Europa Music.
 
-One workflow, three modes:
-  - selftest: exercises ffmpeg + cover + chapters in the container,
-    no Drive/YouTube access needed.
+One workflow, four modes:
+  - selftest: exercises ffmpeg + footage + chapters in the container,
+    no Drive/YouTube/Pexels access needed.
   - scan: walk the Drive album tree; render albums that carry a
     RENDER.json marker but no video yet; retry YouTube uploads for
-    rendered albums whose upload failed (e.g. quota).
+    rendered albums whose upload failed (e.g. quota). If the scan
+    produced no new video at all, render the day's national anthem.
   - render_album: render one explicit album folder (marker or
     markerless WAV folder).
+  - anthem: render one explicit country's national anthem, or the
+    next one in the queue.
 
-Deliverable order per binding spec: MP4 -> Drive album folder FIRST
+BINDING: every video is real moving footage (Pexels clips), never a
+still image or photo slideshow. Without footage the render is SKIPPED
+with a reason, never rendered as a still.
+
+Deliverable order per binding spec: MP4 -> Drive folder FIRST
 (quota-independent archive), then YouTube (best effort, retried on
-later runs). Chapters in the description, first at 0:00:00. No
-watermark: only our own assets enter the encode.
+later runs). One video per day total: an album render or a successful
+YouTube retry counts as the day's video and suppresses the anthem.
 
 NOTE: this module is loaded inside the workflow sandbox. Every import
 that touches the outside world (requests, google, subprocess, file
@@ -35,16 +42,63 @@ THEME_LABELS = {
     "chiptune": "Chiptune",
 }
 
+THEME_FOOTAGE_QUERIES = {
+    "lofi": [
+        "rainy city night", "city night rain window",
+        "cozy study room", "night traffic rain",
+    ],
+    "ambient": [
+        "clouds timelapse", "ocean waves slow",
+        "misty mountains", "northern lights",
+    ],
+    "piano": [
+        "autumn leaves falling", "rain on window",
+        "piano closeup", "forest path",
+    ],
+    "neoclassical": [
+        "candlelight", "old library",
+        "marble architecture", "chandelier",
+    ],
+    "synthwave": [
+        "neon city night", "retro sunset",
+        "tokyo night neon", "laser lights",
+    ],
+    "jazz": [
+        "jazz club", "vinyl record spinning",
+        "night city reflections", "saxophone player",
+    ],
+    "baroque": [
+        "baroque palace", "cathedral interior",
+        "orchestra performance", "ornate architecture",
+    ],
+    "chiptune": [
+        "arcade neon", "retro computer",
+        "game center", "neon lights loop",
+    ],
+    "default": [
+        "night city", "nature aerial",
+        "ocean waves", "clouds timelapse",
+    ],
+}
+
 GENERIC_TAGS = [
     "study music", "focus music", "chill music", "instrumental",
     "music for studying", "background music", "relaxing music",
 ]
 
+ANTHEM_FOLDER_NAME = "Anthems"
+ANTHEM_QUEUE_FILE = "ANTHEM_QUEUE.json"
+ANTHEM_CATALOG_FILE = "ANTHEM_CATALOG.json"
+ANTHEM_LOG_PREFIX = "ANTHEM_RENDER - "
+ANTHEM_ORDER_HEAD = ["Norway", "Denmark", "Sweden", "Finland", "Iceland"]
+ANTHEM_CATALOG_MAX_AGE_SECONDS = 7 * 86400
+
 
 class RenderParams(BaseModel):
-    mode: str = "scan"              # selftest | scan | render_album
-    root_folder_id: str = ""        # AI Music root, for scan
+    mode: str = "scan"              # selftest | scan | render_album | anthem
+    root_folder_id: str = ""        # AI Music root, for scan and anthem
     album_folder_id: str = ""       # explicit album, for render_album
+    country: str = ""               # explicit country, for anthem ("" = next in queue)
     max_albums: int = 1
     test_seconds: int = 0           # > 0: truncate render, skip all uploads
 
@@ -89,6 +143,92 @@ def _track_title(file_name):
     return os.path.splitext(file_name)[0]
 
 
+def _oslo_today():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("Europe/Oslo")).date().isoformat()
+
+
+def _ext_for_mime(mime):
+    return {
+        "audio/ogg": ".ogg",
+        "audio/mpeg": ".mp3",
+        "audio/wav": ".wav",
+        "audio/x-wav": ".wav",
+        "audio/flac": ".flac",
+        "audio/x-flac": ".flac",
+        "audio/webm": ".weba",
+        "audio/mp4": ".m4a",
+    }.get((mime or "").lower(), ".ogg")
+
+
+def _synthetic_clips(workdir, count=2, seconds=5):
+    """Local lavfi clips: exercise the footage path with no API."""
+    import os
+    from worker.rendering import footage as footage_mod
+
+    raws = []
+    for i in range(count):
+        src = os.path.join(workdir, "synthetic_%d.mp4" % i)
+        footage_mod._run([
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24",
+            "-t", str(seconds), "-an",
+            "-c:v", "libx264", "-preset", "veryfast",
+            "-pix_fmt", "yuv420p", src,
+        ])
+        raws.append(src)
+    return raws
+
+
+def _read_or_create(drive, folder_id, name, default):
+    children = drive.list_children(folder_id)
+    f = _by_name(children, name)
+    if f is None:
+        return default, None
+    return drive.read_json(f["id"]), f["id"]
+
+
+def _write_json(drive, folder_id, name, obj, file_id=None):
+    if file_id:
+        drive.update_json(file_id, obj)
+        return file_id
+    children = drive.list_children(folder_id)
+    f = _by_name(children, name)
+    if f:
+        drive.update_json(f["id"], obj)
+        return f["id"]
+    return drive.upload_json(folder_id, name, obj)["id"]
+
+
+def _ensure_child_folder(drive, parent_id, name):
+    children = drive.list_children(parent_id)
+    existing = _by_name(children, name)
+    if existing and existing.get("mimeType") == "application/vnd.google-apps.folder":
+        return existing["id"]
+    return drive.create_folder(parent_id, name)["id"]
+
+
+def _load_anthem_catalog(drive, anthems_id):
+    import time
+
+    cat, fid = _read_or_create(drive, anthems_id, ANTHEM_CATALOG_FILE, None)
+    if cat and cat.get("entries"):
+        age = time.time() - float(cat.get("fetched_epoch") or 0)
+        if age < ANTHEM_CATALOG_MAX_AGE_SECONDS:
+            return cat["entries"]
+    from worker.integrations import wikidata_client
+
+    entries = wikidata_client.fetch_anthem_catalog()
+    if not entries:
+        if cat and cat.get("entries"):
+            return cat["entries"]  # stale catalog beats no catalog
+        raise RuntimeError("empty anthem catalog from Wikidata")
+    _write_json(drive, anthems_id, ANTHEM_CATALOG_FILE,
+                {"fetched_epoch": time.time(), "entries": entries}, fid)
+    return entries
+
+
 def _build_metadata(album_name, theme, marker, chap_data, total_seconds):
     from worker.rendering import chapters as chap
     hours = total_seconds / 3600.0
@@ -100,6 +240,8 @@ def _build_metadata(album_name, theme, marker, chap_data, total_seconds):
         "Welcome to %s — a %s full album of original %s study music." % (album_name, length_txt.lower(), theme_label),
         "",
         "All music on this channel is original AI-composed instrumentals, generated by our own engine. No samples, no third-party licenses.",
+        "",
+        "Video footage: real-world clips via Pexels (free license).",
         "",
         "Tracklist / chapters:",
     ]
@@ -120,14 +262,37 @@ def _build_metadata(album_name, theme, marker, chap_data, total_seconds):
     }
 
 
+def _anthem_metadata(country, anthem_name, audio_info):
+    title = "National Anthem of %s | %s" % (country, anthem_name)
+    music_credit = "Music: %s — %s (source: Wikimedia Commons)" % (
+        audio_info.get("artist") or "unknown artist",
+        audio_info.get("license") or "free license",
+    )
+    lines = [
+        "The national anthem of %s: %s." % (country, anthem_name),
+        "",
+        music_credit,
+        "Video footage: real-world clips of %s via Pexels (free license)." % country,
+        "",
+        "Video by Essays Europa Music. Subscribe for national anthems and original music.",
+    ]
+    tags = [
+        "national anthem", country.lower(), anthem_name.lower(),
+        "anthem", "hymn", "instrumental", "flag",
+        "%s national anthem" % country.lower(),
+    ]
+    return {"title": title, "description": "\n".join(lines), "tags": tags}
+
+
 def _render_one(album_folder_id, test_seconds, drive, uploader=None):
     """Full pipeline for one album folder. Returns the render log dict."""
     import os
     import tempfile
     from worker.integrations import drive_client
     from worker.integrations import youtube_client
+    from worker.integrations import pexels_client
     from worker.rendering import chapters as chap
-    from worker.rendering import cover
+    from worker.rendering import footage as footage_mod
     from worker.rendering import video
 
     children = drive.list_children(album_folder_id)
@@ -159,22 +324,50 @@ def _render_one(album_folder_id, test_seconds, drive, uploader=None):
 
     chap_data = chap.build_chapters(tracks)
 
-    # cover: honor an existing cover image in the album folder
-    cover_png = os.path.join(workdir, "cover.png")
-    cover_file = next(
-        (c for c in children if c["name"].lower() in
-         ("cover.png", "cover.jpg", "cover.jpeg")), None)
-    if cover_file:
-        drive.download_file(cover_file["id"], cover_png)
+    # ---- BINDING: footage only, never still images -------------------
+    clips_meta = []
+    if test_seconds:
+        raws = _synthetic_clips(workdir)
+        reel = footage_mod.build_reel(
+            raws, os.path.join(workdir, "reel.mp4"))
+        out_path = os.path.join(workdir, "album.mp4")
+        footage_mod.render_footage_video(
+            reel, wav_paths, out_path,
+            duration=chap_data["total_seconds"],
+            test_seconds=test_seconds,
+        )
+        visual = "footage (synthetic test)"
+    elif not pexels_client.credentials_available():
+        return {
+            "skipped": True,
+            "reason": "footage required: PEXELS_API_KEY not bound to deployment",
+            "folder_id": album_folder_id,
+        }
     else:
-        cover.write_gradient_png(cover_png, theme, album_name)
+        try:
+            queries = THEME_FOOTAGE_QUERIES.get(theme) or THEME_FOOTAGE_QUERIES["default"]
+            target = min(float(chap_data["total_seconds"]), 900.0)
+            clips = footage_mod.collect_clips(
+                pexels_client, queries, os.path.join(workdir, "raw"), target)
+            reel = footage_mod.build_reel(
+                [c["path"] for c in clips], os.path.join(workdir, "reel.mp4"))
+            out_path = os.path.join(workdir, "album.mp4")
+            footage_mod.render_footage_video(
+                reel, wav_paths, out_path,
+                duration=chap_data["total_seconds"],
+            )
+            visual = "footage"
+            clips_meta = [
+                {"id": c["id"], "user": c["user"], "duration": c["duration"]}
+                for c in clips
+            ]
+        except Exception as exc:  # noqa: BLE001 - skip, never still-fallback
+            return {
+                "skipped": True,
+                "reason": "footage pipeline failed: %s" % exc,
+                "folder_id": album_folder_id,
+            }
 
-    out_path = os.path.join(workdir, "album.mp4")
-    video.render_album_video(
-        wav_paths, cover_png, out_path,
-        test_seconds=test_seconds or None,
-        duration=chap_data["total_seconds"],
-    )
     rendered_seconds = video.probe_duration_seconds(out_path)
     size = os.path.getsize(out_path)
 
@@ -184,6 +377,8 @@ def _render_one(album_folder_id, test_seconds, drive, uploader=None):
         "album": album_name,
         "theme": theme,
         "folder_id": album_folder_id,
+        "visual": visual,
+        "footage_clips": clips_meta,
         "tracks": [
             {"title": t, "time": c["time"], "seconds": c["seconds"]}
             for t, c in zip([x[0] for x in tracks], chap_data["chapters"])
@@ -231,12 +426,160 @@ def _render_one(album_folder_id, test_seconds, drive, uploader=None):
     return log
 
 
+def _anthem_impl(root_folder_id, country, test_seconds):
+    """Render one national anthem video. Returns the render log dict."""
+    import os
+    import tempfile
+    from worker.integrations import commons_client
+    from worker.integrations import drive_client
+    from worker.integrations import pexels_client
+    from worker.integrations import youtube_client
+    from worker.rendering import footage as footage_mod
+    from worker.rendering.video import probe_duration_seconds
+
+    drive = drive_client.DriveClient()
+    anthems_id = _ensure_child_folder(drive, root_folder_id, ANTHEM_FOLDER_NAME)
+
+    queue, queue_fid = _read_or_create(
+        drive, anthems_id, ANTHEM_QUEUE_FILE, {})
+    done = queue.get("done", {})
+
+    if not country:
+        today = _oslo_today()
+        if done and max(done.values()) == today:
+            return {"skipped": True,
+                    "reason": "anthem already rendered today (%s)" % today}
+
+    catalog = _load_anthem_catalog(drive, anthems_id)
+    target = None
+    if country:
+        by_lower = {c["country"].lower(): c for c in catalog}
+        target = by_lower.get(country.strip().lower())
+        if target is None:
+            return {"skipped": True,
+                    "reason": "country not in anthem catalog: %s" % country}
+    else:
+        order = list(ANTHEM_ORDER_HEAD)
+        order += sorted(
+            c["country"] for c in catalog if c["country"] not in order)
+        for name in order:
+            if name in done:
+                continue
+            cand = next((c for c in catalog if c["country"] == name), None)
+            if cand:
+                target = cand
+                break
+        if target is None:
+            return {"skipped": True, "reason": "all catalog countries rendered"}
+
+    country_name = target["country"]
+    if not pexels_client.credentials_available():
+        return {"skipped": True,
+                "reason": "footage required: PEXELS_API_KEY not bound to deployment",
+                "country": country_name}
+
+    workdir = tempfile.mkdtemp(prefix="anthem-")
+    try:
+        audio_info = commons_client.get_audio_info(target["audio_file"])
+        audio_dest = os.path.join(
+            workdir, "anthem_audio%s" % _ext_for_mime(audio_info.get("mime")))
+        commons_client.download(audio_info["url"], audio_dest)
+    except Exception as exc:  # noqa: BLE001 - skip, keep the queue moving
+        return {"skipped": True,
+                "reason": "audio fetch failed: %s" % exc,
+                "country": country_name}
+
+    audio_seconds = probe_duration_seconds(audio_dest) \
+        or audio_info.get("duration_seconds") or 0
+    if audio_seconds < 20:
+        return {"skipped": True,
+                "reason": "anthem audio too short (%.0fs)" % audio_seconds,
+                "country": country_name}
+
+    try:
+        queries = [
+            "%s landscape" % country_name,
+            "%s nature" % country_name,
+            "%s aerial" % country_name,
+            "%s city" % country_name,
+        ]
+        clips = footage_mod.collect_clips(
+            pexels_client, queries, os.path.join(workdir, "raw"),
+            max(float(audio_seconds), 60.0))
+        reel = footage_mod.build_reel(
+            [c["path"] for c in clips], os.path.join(workdir, "reel.mp4"))
+        out_path = os.path.join(workdir, "anthem.mp4")
+        footage_mod.render_footage_video(
+            reel, [audio_dest], out_path,
+            duration=audio_seconds,
+            test_seconds=test_seconds or None,
+        )
+    except Exception as exc:  # noqa: BLE001 - skip, never still-fallback
+        return {"skipped": True,
+                "reason": "footage pipeline failed: %s" % exc,
+                "country": country_name}
+
+    meta = _anthem_metadata(country_name, target["anthem"], audio_info)
+    log = {
+        "type": "anthem",
+        "country": country_name,
+        "anthem": target["anthem"],
+        "audio_file": target["audio_file"],
+        "audio_artist": audio_info.get("artist"),
+        "audio_license": audio_info.get("license"),
+        "audio_seconds": audio_seconds,
+        "visual": "footage",
+        "footage_clips": [
+            {"id": c["id"], "user": c["user"], "duration": c["duration"]}
+            for c in clips
+        ],
+        "rendered_seconds": probe_duration_seconds(out_path),
+        "mp4_bytes": os.path.getsize(out_path),
+        "youtube": meta,
+        "test": bool(test_seconds),
+    }
+
+    if test_seconds:
+        log["skipped_uploads"] = "test mode"
+        return log
+
+    up = drive.upload_resumable(
+        anthems_id, "National Anthem of %s.mp4" % country_name,
+        out_path, "video/mp4")
+    log["drive_file_id"] = up["id"]
+    log["drive_file_name"] = up.get("name")
+    log["youtube_uploaded"] = False
+
+    if youtube_client.credentials_available():
+        try:
+            uploader = youtube_client.YouTubeUploader()
+            res = uploader.upload_video(
+                out_path, meta["title"], meta["description"], meta["tags"])
+            log["youtube_uploaded"] = True
+            log["youtube_video_id"] = res.get("id")
+        except Exception as exc:  # noqa: BLE001 - recorded, retried manually
+            log["youtube_error"] = youtube_client.describe_error(exc)
+    else:
+        log["youtube_error"] = "no YouTube credentials bound to deployment"
+
+    log_file = drive.upload_json(
+        anthems_id, ANTHEM_LOG_PREFIX + country_name + ".json", log)
+    log["render_log_id"] = log_file["id"]
+
+    queue["done"] = done
+    queue["done"][country_name] = _oslo_today()
+    _write_json(drive, anthems_id, ANTHEM_QUEUE_FILE, queue, queue_fid)
+    return log
+
+
 def _selftest_impl():
     import os
     import tempfile
+    from worker.integrations import pexels_client
     from worker.integrations import youtube_client
     from worker.rendering import chapters as chap
     from worker.rendering import cover
+    from worker.rendering import footage as footage_mod
     from worker.rendering import video
 
     workdir = tempfile.mkdtemp(prefix="selftest-")
@@ -246,17 +589,25 @@ def _selftest_impl():
     )
     tracks = [("Selftest Tone", chap.wav_duration_seconds(wav))]
     chap_data = chap.build_chapters(tracks)
-    out = os.path.join(workdir, "selftest.mp4")
-    video.render_album_video([wav], cover_png, out, duration=chap_data["total_seconds"])
+
+    # footage pipeline: synthetic lavfi clips -> reel -> 10s render
+    raws = _synthetic_clips(workdir)
+    reel = footage_mod.build_reel(raws, os.path.join(workdir, "reel.mp4"))
+    out = os.path.join(workdir, "selftest_footage.mp4")
+    footage_mod.render_footage_video(
+        reel, [wav], out, duration=10, test_seconds=10)
     duration = video.probe_duration_seconds(out)
+
     return {
         "ffmpeg": "ok",
+        "footage": "ok",
         "mp4_bytes": os.path.getsize(out),
         "mp4_duration_seconds": duration,
         "chapters": chap_data["chapters"],
         "cover_bytes": os.path.getsize(cover_png),
         "drive_credentials": bool(os.environ.get("GDRIVE_SA_JSON", "").strip()),
         "youtube_credentials": youtube_client.credentials_available(),
+        "pexels_credentials": pexels_client.credentials_available(),
     }
 
 
@@ -351,6 +702,11 @@ async def youtube_retry_activity(job: dict) -> dict:
     return await asyncio.to_thread(_yt_retry_impl, job)
 
 
+@activity(start_to_close_timeout=timedelta(minutes=30), retry_policy_max_attempts=2)
+async def anthem_activity(root_folder_id: str, country: str = "", test_seconds: int = 0) -> dict:
+    return await asyncio.to_thread(_anthem_impl, root_folder_id, country, test_seconds)
+
+
 # ----------------------------------------------------------------- workflow
 
 @workflow.define(name="render_album_video")
@@ -363,6 +719,11 @@ class RenderAlbumVideo:
         if params.mode == "render_album":
             return await render_album_activity(
                 params.album_folder_id, params.test_seconds
+            )
+
+        if params.mode == "anthem":
+            return await anthem_activity(
+                params.root_folder_id, params.country, params.test_seconds
             )
 
         # scan
@@ -383,4 +744,13 @@ class RenderAlbumVideo:
             return results
         for job in found["to_upload"]:
             results["youtube"].append(await youtube_retry_activity(job))
+
+        # daily anthem only if this run published no new video at all
+        new_videos = [
+            r for r in results["rendered"] if not r.get("skipped")
+        ] + results["youtube"]
+        if not new_videos:
+            results["anthem"] = await anthem_activity(
+                params.root_folder_id, params.country
+            )
         return results

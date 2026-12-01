@@ -1,24 +1,46 @@
 # AI Music Video pipeline (Essays Europa Music)
 
-Managed Mistral Workflow that turns finished AI-music albums in Google Drive
-into full-length YouTube videos, server-side, with ffmpeg. No Kapwing, no
-export caps, no watermark.
+Managed Mistral Workflow that turns finished AI-music albums and
+national anthems into full YouTube videos, server-side, with ffmpeg.
+No Kapwing, no export caps, no watermark.
 
 ## What it does
 
-For every album folder under the shared Drive root that contains a
-`RENDER.json` marker but no video yet:
+Two video types, one upload per day:
 
-1. Downloads the WAV masters from Drive (service account, full size).
-2. Builds chapter timestamps from the actual WAV durations.
-3. Renders one MP4: cover image (from the folder, or a procedural
-   gradient), H.264 `-tune stillimage` at 2 fps, AAC 160k, `+faststart`.
-4. Uploads the MP4 back to the album folder in Drive — the
-   quota-independent archive deliverable.
-5. Writes `AI_VIDEO_RENDER.json` (chapters, metadata, state) to the folder.
-6. Best-effort uploads to YouTube (OAuth refresh token). On quota
-   failure the render still succeeds; `scan` retries the upload on a
-   later run.
+1. **Album videos** — for every album folder under the shared Drive
+   root that contains a `RENDER.json` marker but no video yet:
+   - Downloads the WAV masters from Drive (service account, full size).
+   - Builds chapter timestamps from the actual WAV durations.
+   - Fetches themed stock footage clips (Pexels), normalizes them to
+     1280x720@24fps and builds a reel of up to 15 minutes.
+   - Renders one MP4: the footage reel loops over the full album
+     audio, H.264/AAC 160k, `+faststart`.
+   - Uploads the MP4 back to the album folder in Drive — the
+     quota-independent archive deliverable.
+   - Writes `AI_VIDEO_RENDER.json` (chapters, metadata, clip credits,
+     state) to the folder.
+   - Best-effort uploads to YouTube (OAuth refresh token). On quota
+     failure the render still succeeds; `scan` retries the upload on
+     a later run.
+
+2. **National anthem videos** — when a scan produces no new album
+   video, the workflow renders the next anthem in the queue:
+   - Catalog: sovereign states with anthem audio, via one Wikidata
+     SPARQL query (country → anthem → audio file), cached in Drive
+     for 7 days.
+   - Audio: the freely licensed recording from Wikimedia Commons
+     (license and artist go into the video description).
+   - Footage: Pexels clips matching the country (landscape, nature,
+     aerial, city).
+   - Queue: `Anthems/ANTHEM_QUEUE.json` in Drive; Nordic countries
+     first, then alphabetical. Max one anthem per day (Oslo date).
+   - Same deliverable order: MP4 to Drive `Anthems/` first, then
+     YouTube best-effort, then `ANTHEM_RENDER - <Country>.json` log.
+
+**Binding rule:** every video is real moving footage. If footage is
+unavailable (no API key, no search results), the render is SKIPPED
+with a reason — never rendered as a still image or slideshow.
 
 `RENDER.json` (written by the music routine when an album is complete):
 
@@ -33,7 +55,9 @@ For every album folder under the shared Drive root that contains a
 ```
 
 `tracks` (optional, ordered) overrides the default created-time order.
-`youtube` overrides title/description/tags.
+`youtube` overrides title/description/tags. `theme` picks the footage
+query set (lofi, ambient, piano, neoclassical, synthwave, jazz,
+baroque, chiptune).
 
 ## Workflow input
 
@@ -41,9 +65,12 @@ For every album folder under the shared Drive root that contains a
 {"mode": "scan", "root_folder_id": "<AI Music folder id>", "max_albums": 1}
 ```
 
-- `scan` — render marked albums, retry pending YouTube uploads.
+- `scan` — render marked albums, retry pending YouTube uploads; if
+  nothing was published this run, render the day's anthem.
 - `render_album` — force one `album_folder_id` (marker optional).
-- `selftest` — ffmpeg/cover/chapters test, no Drive/YouTube needed.
+- `anthem` — render one `country` (or the next one in the queue).
+- `selftest` — ffmpeg/footage/chapters test, no Drive/YouTube/Pexels
+  needed (synthetic lavfi clips).
 - `test_seconds > 0` — truncate the render and skip all uploads.
 
 ## Secrets (one-time setup, workspace Secrets Manager)
@@ -54,9 +81,10 @@ For every album folder under the shared Drive root that contains a
 | `youtube_refresh_token` | `YOUTUBE_REFRESH_TOKEN` | OAuth refresh token of the channel owner (youtube.upload scope). |
 | `youtube_client_id` | `YOUTUBE_CLIENT_ID`  | OAuth client ID.                           |
 | `youtube_client_secret` | `YOUTUBE_CLIENT_SECRET` | OAuth client secret.                |
+| `pexels_api_key`    | `PEXELS_API_KEY`     | Free Pexels API key (pexels.com/api). Required for ALL video rendering. |
 
-Without these, `selftest` works; `scan`/`render_album` fail fast with a
-clear error.
+Without `pexels_api_key`, `selftest` works and `scan` reports skips
+with a clear reason; no video is rendered.
 
 ## Layout
 
@@ -65,6 +93,6 @@ Dockerfile            python:3.12-slim + ffmpeg, CMD runs the worker
 requirements.txt      mistralai-workflows, pydantic, google-auth, requests
 worker/entrypoints/   worker entrypoint (SDK reads the injected SA token)
 worker/workflows/     render_album_video workflow + activities
-worker/integrations/  Drive + YouTube clients (resumable uploads)
-worker/rendering/     ffmpeg render, chapters, procedural cover
+worker/integrations/  Drive, YouTube, Pexels, Wikidata, Commons clients
+worker/rendering/     footage pipeline, ffmpeg render, chapters, cover
 ```

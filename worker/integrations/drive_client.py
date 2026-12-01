@@ -64,6 +64,25 @@ class DriveClient:
             if not page_token:
                 return out
 
+    # ------------------------------------------------------------ folders
+    def create_folder(self, parent_id, name):
+        metadata = {
+            "name": name,
+            "mimeType": "application/vnd.google-apps.folder",
+            "parents": [parent_id],
+        }
+        r = self.session.post(
+            API + "/files",
+            params={"fields": "id,name", "supportsAllDrives": "true"},
+            json=metadata,
+            timeout=60,
+        )
+        if r.status_code not in (200, 201):
+            raise DriveError(
+                "folder create failed: %s %s" % (r.status_code, r.text[:500])
+            )
+        return r.json()
+
     # ---------------------------------------------------------- download
     def download_file(self, file_id, dest_path, size_hint=None):
         url = "%s/files/%s" % (API, file_id)
