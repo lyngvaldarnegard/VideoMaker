@@ -90,13 +90,12 @@ ANTHEM_FOLDER_NAME = "Anthems"
 ANTHEM_QUEUE_FILE = "ANTHEM_QUEUE.json"
 ANTHEM_CATALOG_FILE = "ANTHEM_CATALOG.json"
 ANTHEM_LOG_PREFIX = "ANTHEM_RENDER - "
-ANTHEM_ORDER_HEAD = ["Norway", "Denmark", "Sweden", "Finland", "Iceland"]
 ANTHEM_CATALOG_MAX_AGE_SECONDS = 7 * 86400
 
 # Famous patriotic/folk songs (PD compositions, freely licensed
 # recordings verified on Commons 01.12.2026). Interleaved into the
-# daily queue: one song per three sovereign-state anthems after the
-# Nordic five. Done-keys carry a "song: " prefix.
+# daily queue: one song per three sovereign-state anthems, after the
+# first three GDP-ranked anthems. Done-keys carry a "song: " prefix.
 FAMOUS_SONGS = [
     {
         "key": "Battle Hymn of the Republic",
@@ -304,6 +303,33 @@ def _load_anthem_catalog(drive, anthems_id):
     _write_json(drive, anthems_id, ANTHEM_CATALOG_FILE,
                 {"fetched_epoch": time.time(), "entries": entries}, fid)
     return entries
+
+
+def _anthem_queue_order(anthems, songs):
+    """Queue order (Sigurd, 01.12.2026): anthems sorted by GDP,
+    largest economy first (see worker/integrations/gdp_order.py);
+    one famous song interleaved per three anthems; countries without
+    GDP data (and historic states) go to the tail, alphabetical."""
+    from worker.integrations import gdp_order
+
+    rank = {name.lower(): i for i, name in enumerate(gdp_order.GDP_ORDER)}
+
+    def sort_key(item):
+        r = rank.get(item["key"].lower())
+        if r is not None:
+            return (0, r, "")
+        return (1, 0, item["key"].lower())
+
+    ranked = sorted(anthems, key=sort_key)
+    order = []
+    si = 0
+    for i, anthem in enumerate(ranked, 1):
+        order.append(anthem)
+        if i % 3 == 0 and si < len(songs):
+            order.append(songs[si])
+            si += 1
+    order += songs[si:]
+    return order
 
 
 def _build_metadata(album_name, theme, marker, chap_data, total_seconds):
@@ -579,18 +605,9 @@ def _anthem_impl(root_folder_id, country, test_seconds):
             return {"skipped": True,
                     "reason": "country not in anthem catalog: %s" % country}
     else:
-        # Nordic five first, then famous songs interleaved one per
-        # three sovereign-state anthems, rest alphabetical
-        by_name = {a["key"]: a for a in anthems}
-        order = [by_name[h] for h in ANTHEM_ORDER_HEAD if h in by_name]
-        remaining = [a for a in anthems if a["key"] not in ANTHEM_ORDER_HEAD]
-        si = 0
-        for i, a in enumerate(remaining):
-            if i % 3 == 0 and si < len(songs):
-                order.append(songs[si])
-                si += 1
-            order.append(a)
-        order += songs[si:]
+        # GDP order (largest economy first), famous songs interleaved
+        # one per three anthems; see _anthem_queue_order
+        order = _anthem_queue_order(anthems, songs)
         for item in order:
             if item["key"] in done:
                 continue
@@ -689,6 +706,15 @@ def _anthem_impl(root_folder_id, country, test_seconds):
                 out_path, meta["title"], meta["description"], meta["tags"])
             log["youtube_uploaded"] = True
             log["youtube_video_id"] = res.get("id")
+            # per-country playlist (Sigurd, 01.12.2026): find or create
+            # the playlist named after the country, add the video
+            try:
+                playlist_id = uploader.ensure_playlist(country_name)
+                uploader.add_to_playlist(playlist_id, res.get("id"))
+                log["youtube_playlist_id"] = playlist_id
+            except Exception as exc:  # noqa: BLE001 - best effort, logged
+                log["youtube_playlist_error"] = (
+                    youtube_client.describe_playlist_error(exc))
         except Exception as exc:  # noqa: BLE001 - recorded, retried manually
             log["youtube_error"] = youtube_client.describe_error(exc)
     else:

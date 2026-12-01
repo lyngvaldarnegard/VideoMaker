@@ -4,6 +4,12 @@ OAuth refresh token of the channel owner, via the YOUTUBE_* secrets.
 Resumable, chunked upload of the finished MP4. Quota failures raise
 QuotaExceeded so the caller can retry on a later run without failing
 the whole render (the Drive copy is already safe by then).
+
+Playlists (Sigurd, 01.12.2026): every anthem/song video is added to
+a per-country playlist. Playlist management needs the
+youtube.force-https scope; the upload path stays on youtube.upload
+alone, so a token without the playlist scope still uploads fine and
+only the playlist add is reported as failed (re-consent fixes it).
 """
 import json
 import os
@@ -13,7 +19,10 @@ from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import AuthorizedSession
 
 YT_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
+PLAYLIST_SCOPE = "https://www.googleapis.com/auth/youtube.force-https"
 UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
+PLAYLISTS_URL = "https://www.googleapis.com/youtube/v3/playlists"
+PLAYLIST_ITEMS_URL = "https://www.googleapis.com/youtube/v3/playlistItems"
 CHUNK = 64 * 1024 * 1024
 
 
@@ -22,6 +31,10 @@ class QuotaExceeded(RuntimeError):
 
 
 class YouTubeError(RuntimeError):
+    pass
+
+
+class PlaylistScopeMissing(RuntimeError):
     pass
 
 
@@ -36,21 +49,24 @@ def credentials_available() -> bool:
     )
 
 
-def _creds():
+def _creds(scopes):
     creds = Credentials(
         token=None,
         refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"].strip(),
         client_id=os.environ["YOUTUBE_CLIENT_ID"].strip(),
         client_secret=os.environ["YOUTUBE_CLIENT_SECRET"].strip(),
         token_uri="https://oauth2.googleapis.com/token",
-        scopes=[YT_SCOPE],
+        scopes=scopes,
     )
     return AuthorizedSession(creds)
 
 
 class YouTubeUploader:
     def __init__(self):
-        self.session = _creds()
+        self.session = _creds([YT_SCOPE])
+        self._playlist_session = None
+
+    # ------------------------------------------------------------- uploads
 
     def upload_video(self, path, title, description, tags,
                      category_id="10", privacy="public"):
@@ -125,6 +141,89 @@ class YouTubeUploader:
                 )
         raise YouTubeError("upload ended without a final response")
 
+    # ----------------------------------------------------------- playlists
+
+    def _pl_session(self):
+        if self._playlist_session is None:
+            self._playlist_session = _creds([PLAYLIST_SCOPE])
+        return self._playlist_session
+
+    def _pl_call(self, method, url, **kwargs):
+        from google.auth.exceptions import RefreshError
+
+        try:
+            r = self._pl_session().request(method, url, **kwargs)
+        except RefreshError as exc:
+            raise PlaylistScopeMissing(
+                "the YouTube refresh token must be re-consented with "
+                "the youtube.force-https scope (%s)" % exc
+            )
+        if r.status_code in (200, 201):
+            return r.json()
+        reason = ""
+        try:
+            reason = r.json()["error"]["errors"][0]["reason"]
+        except Exception:
+            pass
+        if r.status_code in (400, 401, 403) and reason in (
+            "insufficientPermissions", "insufficientAccess",
+            "unauthorized", "accessNotConfigured",
+        ):
+            raise PlaylistScopeMissing(
+                "playlist call failed (%s %s): the YouTube refresh "
+                "token must be re-consented with the "
+                "youtube.force-https scope" % (r.status_code, reason)
+            )
+        raise YouTubeError(
+            "playlist call failed: %s %s" % (r.status_code, r.text[:400])
+        )
+
+    def ensure_playlist(self, title):
+        """Find the channel playlist with this exact title, or create it."""
+        title_norm = title.strip().lower()
+        page_token = ""
+        while True:
+            body = self._pl_call(
+                "GET", PLAYLISTS_URL,
+                params={"part": "snippet", "mine": "true",
+                        "maxResults": 50, "pageToken": page_token},
+                timeout=60,
+            )
+            for pl in body.get("items", []):
+                if (pl.get("snippet", {}).get("title") or "").strip().lower() == title_norm:
+                    return pl["id"]
+            page_token = body.get("nextPageToken")
+            if not page_token:
+                break
+        body = self._pl_call(
+            "POST", PLAYLISTS_URL,
+            params={"part": "snippet,status"},
+            json={
+                "snippet": {
+                    "title": title,
+                    "description": (
+                        "National anthems and songs related to %s "
+                        "from Essays Europa Music." % title
+                    ),
+                },
+                "status": {"privacyStatus": "public"},
+            },
+            timeout=60,
+        )
+        return body["id"]
+
+    def add_to_playlist(self, playlist_id, video_id):
+        body = self._pl_call(
+            "POST", PLAYLIST_ITEMS_URL,
+            params={"part": "snippet"},
+            json={"snippet": {
+                "playlistId": playlist_id,
+                "resourceId": {"kind": "youtube#video", "videoId": video_id},
+            }},
+            timeout=60,
+        )
+        return body["id"]
+
 
 def _error_reason(body):
     try:
@@ -136,4 +235,10 @@ def _error_reason(body):
 def describe_error(exc) -> str:
     if isinstance(exc, QuotaExceeded):
         return "quota_exceeded"
+    return "error: %s" % exc
+
+
+def describe_playlist_error(exc) -> str:
+    if isinstance(exc, PlaylistScopeMissing):
+        return "playlist scope missing: %s" % exc
     return "error: %s" % exc
