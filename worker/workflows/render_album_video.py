@@ -6,7 +6,7 @@ One workflow, four modes:
   - scan: walk the Drive album tree; render albums that carry a
     RENDER.json marker but no video yet; retry YouTube uploads for
     rendered albums whose upload failed (e.g. quota). Then refill the
-    7-day scheduled buffer (SCHEDULE.json): render + schedule
+    10-day scheduled buffer (SCHEDULE.json): render + schedule
     anthem/song uploads at the next free 12:00 Oslo slots.
   - render_album: render one explicit album folder (marker or
     markerless WAV folder).
@@ -113,12 +113,12 @@ ANTHEM_QUEUE_FILE = "ANTHEM_QUEUE.json"
 ANTHEM_CATALOG_FILE = "ANTHEM_CATALOG.json"
 ANTHEM_LOG_PREFIX = "ANTHEM_RENDER - "
 
-# 7-day scheduled buffer (Sigurd, 01.12): the channel should always have
+# Scheduled buffer (Sigurd, 01.12; target 10 days from 02.12): the channel always has
 # SCHEDULE_TARGET_DAYS videos scheduled ahead (publishAt). When the
 # buffer is short, the scan refills it from the anthem/song queue; when
 # full, scans idle. Replaces the old one-video-per-day rule.
 SCHEDULE_FILE = "SCHEDULE.json"
-SCHEDULE_TARGET_DAYS = 7
+SCHEDULE_TARGET_DAYS = 10
 SCHEDULE_PUBLISH_HOUR = 12          # Oslo, per scheduled slot
 MAX_SCHEDULED_RENDERS_PER_RUN = 4   # quota safety per scan run
 ANTHEM_CATALOG_MAX_AGE_SECONDS = 7 * 86400
@@ -725,7 +725,7 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
     """Render one national anthem video. Returns the render log dict.
 
     publish_at (ISO, Oslo) uploads the video as private with publishAt
-    set — YouTube publishes it automatically (7-day buffer mode).
+    set — YouTube publishes it automatically (scheduled buffer mode).
     """
     import os
     import tempfile
@@ -969,7 +969,7 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
         anthems_id, ANTHEM_LOG_PREFIX + target["title"] + ".json", log)
     log["render_log_id"] = log_file["id"]
 
-    # scheduled upload (7-day buffer mode): record the slot
+    # scheduled upload (buffer mode): record the slot
     if log.get("youtube_uploaded") and publish_at:
         log["scheduled_publish_at"] = publish_at
         sched, sched_fid = _read_schedule(drive, anthems_id)
@@ -1167,7 +1167,7 @@ async def anthem_activity(root_folder_id: str, country: str = "", test_seconds: 
 
 
 def _buffer_status_impl(root_folder_id):
-    """Count the live 7-day buffer and compute the next free slot."""
+    """Count the live scheduled buffer and compute the next free slot."""
     from worker.integrations import drive_client
     drive = drive_client.DriveWriter()
     anthems_id = _ensure_child_folder(drive, root_folder_id, ANTHEM_FOLDER_NAME)
@@ -1224,9 +1224,10 @@ class RenderAlbumVideo:
         for job in found["to_upload"]:
             results["youtube"].append(await youtube_retry_activity(job))
 
-        # 7-day scheduled buffer (Sigurd, 01.12): keep the channel 7
-        # videos ahead; refill from the anthem/song queue when short,
-        # idle when full. Explicit country = direct order, bypasses it.
+        # Scheduled buffer (Sigurd 01.12; 10 days from 02.12): keep the
+        # channel SCHEDULE_TARGET_DAYS videos ahead; refill from the
+        # anthem/song queue when short, idle when full. Explicit country
+        # = direct order, bypasses it.
         if params.country:
             results["anthem"] = await anthem_activity(
                 params.root_folder_id, params.country, params.test_seconds
