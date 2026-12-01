@@ -313,13 +313,22 @@ def _render_one(album_folder_id, test_seconds, drive, uploader=None):
         return {"skipped": True, "reason": "no wav masters in folder",
                 "folder_id": album_folder_id}
 
-    # footage availability checked BEFORE the (large) WAV download
-    if not test_seconds and not pexels_client.credentials_available():
-        return {
-            "skipped": True,
-            "reason": "footage required: PEXELS_API_KEY not bound to deployment",
-            "folder_id": album_folder_id,
-        }
+    # footage + Drive writer availability checked BEFORE the (large) WAV
+    # download: both are binding requirements for a publishable render
+    if not test_seconds:
+        if not pexels_client.credentials_available():
+            return {
+                "skipped": True,
+                "reason": "footage required: PEXELS_API_KEY not bound to deployment",
+                "folder_id": album_folder_id,
+            }
+        if not drive_client.write_credentials_available():
+            return {
+                "skipped": True,
+                "reason": "Drive OAuth writer required: drive_refresh_token "
+                          "not bound (service accounts cannot own files)",
+                "folder_id": album_folder_id,
+            }
 
     workdir = tempfile.mkdtemp(prefix="album-")
     wav_paths = []
@@ -396,8 +405,10 @@ def _render_one(album_folder_id, test_seconds, drive, uploader=None):
         log["skipped_uploads"] = "test mode"
         return log
 
+    writer = drive_client.DriveWriter()
+
     # 1) Drive archive — always first, quota-independent deliverable
-    up = drive.upload_resumable(
+    up = writer.upload_resumable(
         album_folder_id,
         "%s (Full Album).mp4" % album_name,
         out_path,
@@ -421,7 +432,7 @@ def _render_one(album_folder_id, test_seconds, drive, uploader=None):
     else:
         log["youtube_error"] = "no YouTube credentials bound to deployment"
 
-    log_file = drive.upload_json(
+    log_file = writer.upload_json(
         album_folder_id, drive_client.RENDER_LOG, log
     )
     log["render_log_id"] = log_file["id"]
@@ -439,7 +450,11 @@ def _anthem_impl(root_folder_id, country, test_seconds):
     from worker.rendering import footage as footage_mod
     from worker.rendering.video import probe_duration_seconds
 
-    drive = drive_client.DriveClient()
+    if not test_seconds and not drive_client.write_credentials_available():
+        return {"skipped": True,
+                "reason": "Drive OAuth writer required: drive_refresh_token "
+                          "not bound (service accounts cannot own files)"}
+    drive = drive_client.DriveWriter()
     anthems_id = _ensure_child_folder(drive, root_folder_id, ANTHEM_FOLDER_NAME)
 
     queue, queue_fid = _read_or_create(
@@ -475,7 +490,7 @@ def _anthem_impl(root_folder_id, country, test_seconds):
             return {"skipped": True, "reason": "all catalog countries rendered"}
 
     country_name = target["country"]
-    if not pexels_client.credentials_available():
+    if not test_seconds and not pexels_client.credentials_available():
         return {"skipped": True,
                 "reason": "footage required: PEXELS_API_KEY not bound to deployment",
                 "country": country_name}
@@ -577,6 +592,7 @@ def _anthem_impl(root_folder_id, country, test_seconds):
 def _selftest_impl():
     import os
     import tempfile
+    from worker.integrations import drive_client
     from worker.integrations import pexels_client
     from worker.integrations import youtube_client
     from worker.rendering import chapters as chap
@@ -608,6 +624,7 @@ def _selftest_impl():
         "chapters": chap_data["chapters"],
         "cover_bytes": os.path.getsize(cover_png),
         "drive_credentials": bool(os.environ.get("GDRIVE_SA_JSON", "").strip()),
+        "drive_write_credentials": drive_client.write_credentials_available(),
         "youtube_credentials": youtube_client.credentials_available(),
         "pexels_credentials": pexels_client.credentials_available(),
     }

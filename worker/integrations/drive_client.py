@@ -195,3 +195,44 @@ class DriveClient:
         )
         r.raise_for_status()
         return r.json()
+
+
+def write_credentials_available():
+    """OAuth writer (the human account) availability.
+
+    Since late 2025 Google blocks service accounts from owning files
+    ("Service Accounts do not have storage quota"), so every WRITE
+    (upload/update) must go through OAuth as the human user. Reads
+    stay on the service account.
+    """
+    return all(
+        os.environ.get(k, "").strip()
+        for k in (
+            "DRIVE_REFRESH_TOKEN",
+            "YOUTUBE_CLIENT_ID",
+            "YOUTUBE_CLIENT_SECRET",
+        )
+    )
+
+
+class DriveWriter(DriveClient):
+    """Drive client authenticated as the human user (OAuth refresh token).
+
+    Shares all methods with DriveClient; only the credential source
+    differs. Env vars: DRIVE_REFRESH_TOKEN + YOUTUBE_CLIENT_ID +
+    YOUTUBE_CLIENT_SECRET (the same OAuth client as YouTube, with
+    the drive scope consented).
+    """
+
+    def __init__(self):
+        from google.oauth2.credentials import Credentials
+
+        creds = Credentials(
+            token=None,
+            refresh_token=os.environ["DRIVE_REFRESH_TOKEN"].strip(),
+            client_id=os.environ["YOUTUBE_CLIENT_ID"].strip(),
+            client_secret=os.environ["YOUTUBE_CLIENT_SECRET"].strip(),
+            token_uri="https://oauth2.googleapis.com/token",
+            scopes=[DRIVE_SCOPE],
+        )
+        super().__init__(creds)
