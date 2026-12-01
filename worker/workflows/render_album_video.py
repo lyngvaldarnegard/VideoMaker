@@ -30,6 +30,7 @@ I/O) happens INSIDE the activity implementations, never at module top.
 """
 import asyncio
 from datetime import timedelta
+from typing import Optional
 
 from pydantic import BaseModel
 from mistralai.workflows import workflow, activity
@@ -1154,7 +1155,7 @@ async def youtube_retry_activity(job: dict) -> dict:
 
 
 @activity(start_to_close_timeout=timedelta(minutes=30), retry_policy_max_attempts=2)
-async def anthem_activity(root_folder_id: str, country: str = "", test_seconds: int = 0, publish_at: str = "", skip_keys=None) -> dict:
+async def anthem_activity(root_folder_id: str, country: str = "", test_seconds: int = 0, publish_at: str = "", skip_keys: Optional[list] = None) -> dict:
     return await asyncio.to_thread(_anthem_impl, root_folder_id, country,
                                    test_seconds, progress=_hb,
                                    publish_at=publish_at or None,
