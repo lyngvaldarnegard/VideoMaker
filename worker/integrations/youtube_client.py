@@ -70,7 +70,10 @@ class YouTubeUploader:
         r = self.session.post(
             UPLOAD_URL,
             params={"uploadType": "resumable", "part": "snippet,status"},
-            headers={n            },
+            headers={
+                "X-Upload-Content-Type": "video/mp4",
+                "X-Upload-Content-Length": str(total),
+            },
             json=metadata,
             timeout=120,
         )
