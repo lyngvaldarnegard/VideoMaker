@@ -202,8 +202,33 @@ def render_footage_video(reel_path, audio_paths, out_path, duration,
     return out_path
 
 
-def collect_clips(pexels, queries, workdir, target_seconds):
+def _tags_match(tags, tokens):
+    """True if any token appears in the clip tags as a whole word.
+
+    Pixabay's fuzzy search returns clips from other countries ("united
+    states landscape" returned Ukrainian flag and UK beach clips), so
+    anthem footage must be verified against the target country before
+    download. Word matching avoids "uk" matching inside "ukraine".
+    """
+    import re
+
+    if not tags or not tokens:
+        return False
+    hay = " " + re.sub(r"[^a-z0-9]+", " ", (tags or "").lower()) + " "
+    for token in tokens:
+        tok = re.sub(r"[^a-z0-9]+", " ", token.lower()).strip()
+        if tok and " " + tok + " " in hay:
+            return True
+    return False
+
+
+def collect_clips(pexels, queries, workdir, target_seconds, require_tags=None):
     """Search Pexels and download clips until target_seconds is reached.
+
+    require_tags: when set (list of tokens), a clip is downloaded only
+    if its tags match one of the tokens (word match, case-insensitive).
+    Results without tags are skipped — wrong-country footage must never
+    be published, so an unverifiable clip is treated as a non-match.
 
     Returns [{path, id, duration, user}, ...]. Raises if under
     MIN_REEL_SECONDS of footage could be collected.
@@ -223,6 +248,8 @@ def collect_clips(pexels, queries, workdir, target_seconds):
             if v["id"] in seen or total >= target_seconds:
                 continue
             seen.add(v["id"])
+            if require_tags and not _tags_match(v.get("tags"), require_tags):
+                continue
             dest = os.path.join(workdir, "raw_%03d.mp4" % (len(clips) + 1))
             try:
                 pexels.download(v["url"], dest)
@@ -233,6 +260,7 @@ def collect_clips(pexels, queries, workdir, target_seconds):
                 "id": v["id"],
                 "duration": v["duration"],
                 "user": v["user"],
+                "tags": v.get("tags") or "",
             })
             total += v["duration"]
     if total < MIN_REEL_SECONDS:

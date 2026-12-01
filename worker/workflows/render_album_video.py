@@ -103,6 +103,45 @@ THEME_FOOTAGE_QUERIES = {
     ],
 }
 
+# Per-country footage tag tokens (Sigurd, 02.12.2026): Pixabay's fuzzy
+# search returned wrong-country clips for "united states ..." queries
+# (Ukrainian flag clips, UK beaches, a UAE mosque, a Brazil lighthouse
+# — 16 of 22 clips in Battle Hymn were wrong). Every anthem/song clip
+# must carry one of the country's tokens in its tags, else it is
+# skipped. Default: the country name itself.
+COUNTRY_FOOTAGE_TOKENS = {
+    "united states": ["united states", "usa", "america", "american"],
+    "united kingdom": ["united kingdom", "uk", "england", "scotland",
+                       "wales", "britain", "british", "london"],
+    "china": ["china", "chinese", "beijing", "shanghai"],
+    "canada": ["canada", "canadian"],
+    "south korea": ["south korea", "korea", "korean", "seoul"],
+    "netherlands": ["netherlands", "holland", "dutch"],
+    "denmark": ["denmark", "danish", "copenhagen"],
+    "united arab emirates": ["united arab emirates", "uae", "dubai",
+                             "abu dhabi"],
+    "saudi arabia": ["saudi arabia", "saudi", "riyadh"],
+    "russia": ["russia", "russian", "moscow", "siberia"],
+}
+
+# Extra per-country queries: long patriotic songs need 5+ minutes of
+# country-tagged footage, and the base pool is thin after the tag
+# filter. Only "united states" needed help so far.
+COUNTRY_EXTRA_QUERIES = {
+    "united states": [
+        "united states flag", "american flag waving", "new york city",
+        "statue of liberty", "washington dc", "grand canyon",
+        "san francisco", "american countryside",
+    ],
+}
+
+
+def _country_footage_tokens(country_name):
+    key = (country_name or "").strip().lower()
+    if not key:
+        return None
+    return COUNTRY_FOOTAGE_TOKENS.get(key, [key])
+
 GENERIC_TAGS = [
     "study music", "focus music", "chill music", "instrumental",
     "music for studying", "background music", "relaxing music",
@@ -112,6 +151,38 @@ ANTHEM_FOLDER_NAME = "Anthems"
 ANTHEM_QUEUE_FILE = "ANTHEM_QUEUE.json"
 ANTHEM_CATALOG_FILE = "ANTHEM_CATALOG.json"
 ANTHEM_LOG_PREFIX = "ANTHEM_RENDER - "
+
+# Curated catalog entries (Sigurd, 02.12.2026): these countries' Wikidata
+# anthem items carry no P51 audio, so the SPARQL catalog skipped them
+# entirely — China (#2 by GDP) never rendered. Verified recordings on
+# Wikimedia Commons; merged in on every catalog read (cache or fresh).
+ANTHEM_CATALOG_OVERRIDES = {
+    "China": {
+        "country": "China",
+        "anthem": "March of the Volunteers",
+        "audio_file": "File:March of the Volunteers (Pathe Records - 1935).ogg",
+    },
+    "United Kingdom": {
+        "country": "United Kingdom",
+        "anthem": "God Save the King",
+        "audio_file": "File:United States Navy Band - God Save the Queen.oga",
+    },
+    "Spain": {
+        "country": "Spain",
+        "anthem": "Marcha Real",
+        "audio_file": "File:Marcha Real-Royal March by US Navy Band.ogg",
+    },
+    "Netherlands": {
+        "country": "Netherlands",
+        "anthem": "Wilhelmus",
+        "audio_file": "File:United States Navy Band - Het Wilhelmus.ogg",
+    },
+    "Denmark": {
+        "country": "Denmark",
+        "anthem": "Der er et yndigt land",
+        "audio_file": "File:Der er et yndigt land.ogg",
+    },
+}
 
 # Scheduled buffer (Sigurd, 01.12; target 10 days from 02.12): the channel always has
 # SCHEDULE_TARGET_DAYS videos scheduled ahead (publishAt). When the
@@ -414,6 +485,18 @@ def _ensure_child_folder(drive, parent_id, name):
     return drive.create_folder(parent_id, name)["id"]
 
 
+def _apply_catalog_overrides(entries):
+    """Merge curated overrides into a catalog entry list (see
+    ANTHEM_CATALOG_OVERRIDES). Never replaces Wikidata entries for
+    countries that do have one — only fills the gaps."""
+    have = {e.get("country") for e in entries}
+    merged = list(entries)
+    for country, entry in ANTHEM_CATALOG_OVERRIDES.items():
+        if country not in have:
+            merged.append(dict(entry))
+    return sorted(merged, key=lambda e: e.get("country") or "")
+
+
 def _load_anthem_catalog(drive, anthems_id):
     import time
 
@@ -421,24 +504,27 @@ def _load_anthem_catalog(drive, anthems_id):
     if cat and cat.get("entries"):
         age = time.time() - float(cat.get("fetched_epoch") or 0)
         if age < ANTHEM_CATALOG_MAX_AGE_SECONDS:
-            return cat["entries"]
+            return _apply_catalog_overrides(cat["entries"])
     from worker.integrations import wikidata_client
 
     entries = wikidata_client.fetch_anthem_catalog()
     if not entries:
         if cat and cat.get("entries"):
-            return cat["entries"]  # stale catalog beats no catalog
+            return _apply_catalog_overrides(cat["entries"])  # stale catalog beats no catalog
         raise RuntimeError("empty anthem catalog from Wikidata")
+    entries = _apply_catalog_overrides(entries)
     _write_json(drive, anthems_id, ANTHEM_CATALOG_FILE,
                 {"fetched_epoch": time.time(), "entries": entries}, fid)
     return entries
 
 
 def _anthem_queue_order(anthems, songs):
-    """Queue order (Sigurd, 01.12.2026): anthems sorted by GDP,
-    largest economy first (see worker/integrations/gdp_order.py);
-    one famous song interleaved per three anthems; countries without
-    GDP data (and historic states) go to the tail, alphabetical."""
+    """Queue order (Sigurd, 02.12.2026): ALL national anthems first,
+    GDP largest first (see worker/integrations/gdp_order.py); famous
+    songs only after every anthem. The 01.12 one-song-per-three-anthems
+    interleave is retired — Battle Hymn scheduled before remaining
+    anthems was wrong. Countries without GDP data go to the tail,
+    alphabetical."""
     from worker.integrations import gdp_order
 
     rank = {name.lower(): i for i, name in enumerate(gdp_order.GDP_ORDER)}
@@ -449,15 +535,8 @@ def _anthem_queue_order(anthems, songs):
             return (0, r, "")
         return (1, 0, item["key"].lower())
 
-    ranked = sorted(anthems, key=sort_key)
-    order = []
-    si = 0
-    for i, anthem in enumerate(ranked, 1):
-        order.append(anthem)
-        if i % 3 == 0 and si < len(songs):
-            order.append(songs[si])
-            si += 1
-    order += songs[si:]
+    order = sorted(anthems, key=sort_key)
+    order.extend(songs)
     return order
 
 
@@ -860,13 +939,19 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                 "%s nature" % country_name,
                 "%s aerial" % country_name,
                 "%s city" % country_name,
-            ]
+                "%s 4k" % country_name,
+                "%s flag" % country_name,
+            ] + COUNTRY_EXTRA_QUERIES.get(
+                country_name.strip().lower(), [])
             if progress:
                 progress({"stage": "collect_footage",
                           "country": country_name})
+            # Sigurd, 02.12: clip tags must confirm the target country —
+            # fuzzy search alone put wrong-country clips in anthems.
             clips = footage_mod.collect_clips(
                 provider, queries, os.path.join(workdir, "raw"),
-                max(float(audio_seconds), 60.0))
+                max(float(audio_seconds), 60.0),
+                require_tags=_country_footage_tokens(country_name))
             if progress:
                 progress({"stage": "build_reel", "clips": len(clips)})
             reel = footage_mod.build_reel(
@@ -1186,6 +1271,34 @@ async def buffer_status_activity(root_folder_id: str) -> dict:
     return await asyncio.to_thread(_buffer_status_impl, root_folder_id)
 
 
+def _anthem_queue_pending_impl(root_folder_id):
+    """Count anthem/song queue items not yet rendered."""
+    from worker.integrations import drive_client
+    drive = drive_client.DriveWriter()
+    anthems_id = _ensure_child_folder(drive, root_folder_id, ANTHEM_FOLDER_NAME)
+    queue, _fid = _read_or_create(drive, anthems_id, ANTHEM_QUEUE_FILE, {})
+    done = set((queue.get("done") or {}).keys())
+    catalog = _load_anthem_catalog(drive, anthems_id)
+    anthems = [
+        {"kind": "anthem", "key": c["country"], "title": c["anthem"],
+         "country": c["country"], "audio_file": c["audio_file"]}
+        for c in catalog
+    ]
+    songs = [
+        {"kind": "song", "key": "song: " + s["key"], "title": s["key"],
+         "country": s["country"], "subtitle": s["subtitle"],
+         "audio_file": s["audio_file"]}
+        for s in FAMOUS_SONGS
+    ]
+    order = _anthem_queue_order(anthems, songs)
+    return sum(1 for item in order if item["key"] not in done)
+
+
+@activity(start_to_close_timeout=timedelta(minutes=10), retry_policy_max_attempts=2)
+async def anthem_queue_pending_activity(root_folder_id: str) -> int:
+    return await asyncio.to_thread(_anthem_queue_pending_impl, root_folder_id)
+
+
 # ----------------------------------------------------------------- workflow
 
 @workflow.define(name="render_album_video", execution_timeout=timedelta(hours=6))
@@ -1213,12 +1326,22 @@ class RenderAlbumVideo:
             "rendered": [],
             "youtube": [],
         }
-        for album in found["to_render"][: max(0, params.max_albums)]:
-            results["rendered"].append(
-                await render_album_activity(
-                    album["folder_id"], params.test_seconds
+        # Sigurd, 02.12: focus on the national anthems — do not spend
+        # runs rendering (unpublishable, >15 min) albums while anthem
+        # queue items are still pending.
+        pending = await anthem_queue_pending_activity(params.root_folder_id)
+        if pending and not params.test_seconds:
+            results["albums_deferred"] = {
+                "pending_anthems": pending,
+                "albums_skipped": len(found["to_render"]),
+            }
+        else:
+            for album in found["to_render"][: max(0, params.max_albums)]:
+                results["rendered"].append(
+                    await render_album_activity(
+                        album["folder_id"], params.test_seconds
+                    )
                 )
-            )
         if params.test_seconds:
             return results
         for job in found["to_upload"]:

@@ -16,8 +16,13 @@ def credentials_available():
     return bool(os.environ.get("PIXABAY_API_KEY", "").strip())
 
 
-def search_videos(query, per_page=20):
-    """Search videos; return list of smallest >=720p MP4s."""
+def search_videos(query, per_page=40):
+    """Search videos; return list of smallest >=720p MP4s.
+
+    `tags` is included so callers can verify the clip actually matches
+    the search intent (Pixabay's fuzzy search returns clips from other
+    countries; see collect_clips require_tags).
+    """
     r = requests.get(
         SEARCH_URL,
         params={
@@ -47,6 +52,7 @@ def search_videos(query, per_page=20):
             "height": f.get("height"),
             "duration": float(v.get("duration") or 0),
             "user": v.get("user") or "",
+            "tags": v.get("tags") or "",
         })
     return out
 
