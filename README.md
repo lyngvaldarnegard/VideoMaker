@@ -12,8 +12,9 @@ Two video types, one upload per day:
    root that contains a `RENDER.json` marker but no video yet:
    - Downloads the WAV masters from Drive (service account, full size).
    - Builds chapter timestamps from the actual WAV durations.
-   - Fetches themed stock footage clips (Pexels), normalizes them to
-     1280x720@24fps and builds a reel of up to 15 minutes.
+   - Fetches themed stock footage clips (Pexels, or Pixabay as
+     fallback), normalizes them to 1280x720@24fps and builds a reel
+     of up to 15 minutes.
    - Renders one MP4: the footage reel loops over the full album
      audio, H.264/AAC 160k, `+faststart`.
    - Uploads the MP4 back to the album folder in Drive — the
@@ -35,8 +36,8 @@ Two video types, one upload per day:
      (public-domain / CC recordings from Wikimedia Commons, verified).
    - Audio: the freely licensed recording from Wikimedia Commons
      (license and artist go into the video description).
-   - Footage: Pexels clips matching the country (landscape, nature,
-     aerial, city).
+   - Footage: Pexels/Pixabay clips matching the country (landscape,
+     nature, aerial, city).
    - Queue: `Anthems/ANTHEM_QUEUE.json` in Drive; Nordic countries
      first, then interleaved. Max one video per day (Oslo date).
    - Same deliverable order: MP4 to Drive `Anthems/` first, then
@@ -86,10 +87,13 @@ baroque, chiptune).
 | `youtube_refresh_token` | `YOUTUBE_REFRESH_TOKEN` | OAuth refresh token of the channel owner (youtube.upload scope). |
 | `youtube_client_id` | `YOUTUBE_CLIENT_ID`  | OAuth client ID.                           |
 | `youtube_client_secret` | `YOUTUBE_CLIENT_SECRET` | OAuth client secret.                |
-| `pexels_api_key`    | `PEXELS_API_KEY`     | Free Pexels API key (pexels.com/api). Required for ALL video rendering. |
+| `pexels_api_key`    | `PEXELS_API_KEY`     | Free Pexels API key (pexels.com/api). Optional: Pexels has paused new key issuance; used only if you already hold a key. |
+| `pixabay_api_key`   | `PIXABAY_API_KEY`    | Free Pixabay API key (pixabay.com/api/docs). Fallback footage provider, used when no Pexels key is bound. |
 
-Without `pexels_api_key` and `drive_refresh_token`, `selftest` works
-and `scan` reports skips with a clear reason; no video is rendered.
+One footage key is required for ALL video rendering: `pexels_api_key`
+if you hold one, otherwise `pixabay_api_key`. Without a footage key
+and `drive_refresh_token`, `selftest` works and `scan` reports skips
+with a clear reason; no video is rendered.
 
 ## Layout
 
@@ -98,6 +102,6 @@ Dockerfile            python:3.12-slim + ffmpeg, CMD runs the worker
 requirements.txt      mistralai-workflows, pydantic, google-auth, requests
 worker/entrypoints/   worker entrypoint (SDK reads the injected SA token)
 worker/workflows/     render_album_video workflow + activities
-worker/integrations/  Drive, YouTube, Pexels, Wikidata, Commons clients
+worker/integrations/  Drive, YouTube, Pexels, Pixabay, Wikidata, Commons clients
 worker/rendering/     footage pipeline, ffmpeg render, chapters, cover
 ```
