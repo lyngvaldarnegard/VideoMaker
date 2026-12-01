@@ -173,6 +173,7 @@ def _render_one(album_folder_id, test_seconds, drive, uploader=None):
     video.render_album_video(
         wav_paths, cover_png, out_path,
         test_seconds=test_seconds or None,
+        duration=chap_data["total_seconds"],
     )
     rendered_seconds = video.probe_duration_seconds(out_path)
     size = os.path.getsize(out_path)
@@ -246,7 +247,7 @@ def _selftest_impl():
     tracks = [("Selftest Tone", chap.wav_duration_seconds(wav))]
     chap_data = chap.build_chapters(tracks)
     out = os.path.join(workdir, "selftest.mp4")
-    video.render_album_video([wav], cover_png, out)
+    video.render_album_video([wav], cover_png, out, duration=chap_data["total_seconds"])
     duration = video.probe_duration_seconds(out)
     return {
         "ffmpeg": "ok",
