@@ -987,10 +987,14 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
         ]
         _write_json(drive, anthems_id, SCHEDULE_FILE, sched, sched_fid)
 
-    # quota failure: leave the item undone so the next run retries it
+    # upload failure (quota or anything else): leave the item undone
+    # so the next run re-renders and retries the upload (01.12: the
+    # Germany anthem was about to be marked done despite a failed
+    # YouTube upload, which would have silently dropped it)
     err = str(log.get("youtube_error") or "")
-    if "quota" in err.lower():
-        log["queue_note"] = "not marked done: quota — next run retries"
+    if err:
+        log["queue_note"] = ("not marked done: upload failed — "
+                             "next run retries (%s)" % err[:140])
         return log
 
     queue["done"] = done

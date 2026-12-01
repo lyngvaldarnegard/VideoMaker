@@ -177,7 +177,7 @@ class DriveClient:
     def update_json(self, file_id, obj):
         body = json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")
         r = self.session.patch(
-            "%s/upload/files/%s" % (UPLOAD_API, file_id),
+            "%s/files/%s" % (UPLOAD_API, file_id),
             params={"uploadType": "media", "fields": "id", "supportsAllDrives": "true"},
             data=body,
             headers={"Content-Type": "application/json"},

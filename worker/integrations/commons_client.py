@@ -26,6 +26,11 @@ _TAG_RE = re.compile(r"<[^>]+")
 
 def _strip_html(value):
     text = _TAG_RE.sub("", value or "")
+    # Commons extmetadata often carries stray angle-bracket junk such
+    # as ">>Composition: X> >Performance: Y>>". YouTube rejects
+    # descriptions containing raw < or > (invalidDescription, seen
+    # live 01.12 on the Germany anthem), so strip them everywhere.
+    text = text.replace("<", " ").replace(">", " ")
     return " ".join(text.split()).strip()
 
 
