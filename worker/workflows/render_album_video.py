@@ -108,6 +108,15 @@ ANTHEM_FOLDER_NAME = "Anthems"
 ANTHEM_QUEUE_FILE = "ANTHEM_QUEUE.json"
 ANTHEM_CATALOG_FILE = "ANTHEM_CATALOG.json"
 ANTHEM_LOG_PREFIX = "ANTHEM_RENDER - "
+
+# 7-day scheduled buffer (Sigurd, 01.12): the channel should always have
+# SCHEDULE_TARGET_DAYS videos scheduled ahead (publishAt). When the
+# buffer is short, the scan refills it from the anthem/song queue; when
+# full, scans idle. Replaces the old one-video-per-day rule.
+SCHEDULE_FILE = "SCHEDULE.json"
+SCHEDULE_TARGET_DAYS = 7
+SCHEDULE_PUBLISH_HOUR = 12          # Oslo, per scheduled slot
+MAX_SCHEDULED_RENDERS_PER_RUN = 4   # quota safety per scan run
 ANTHEM_CATALOG_MAX_AGE_SECONDS = 7 * 86400
 
 # Famous patriotic/folk songs (PD compositions, freely licensed
@@ -255,6 +264,58 @@ def _oslo_today():
     from datetime import datetime
     from zoneinfo import ZoneInfo
     return datetime.now(ZoneInfo("Europe/Oslo")).date().isoformat()
+
+
+def _oslo_now():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("Europe/Oslo"))
+
+
+def _parse_iso(value):
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _read_schedule(drive, anthems_id):
+    sched, fid = _read_or_create(drive, anthems_id, SCHEDULE_FILE, None)
+    return (sched or {"entries": []}), fid
+
+
+def _scheduled_future_count(sched, now=None):
+    """Entries with a publish_at still in the future (the live buffer)."""
+    now = now or _oslo_now()
+    n = 0
+    for e in (sched.get("entries") or []):
+        pub = _parse_iso(e.get("publish_at"))
+        if pub is not None and pub > now:
+            n += 1
+    return n
+
+
+def _next_publish_slot(sched, now=None):
+    """First free Oslo day at SCHEDULE_PUBLISH_HOUR, starting today."""
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    now = now or _oslo_now()
+    taken = set()
+    for e in (sched.get("entries") or []):
+        pub = _parse_iso(e.get("publish_at"))
+        if pub is not None:
+            taken.add(pub.date())
+    day = now.date()
+    for _ in range(60):
+        if day not in taken:
+            slot = datetime(day.year, day.month, day.day,
+                            SCHEDULE_PUBLISH_HOUR, 0, 0,
+                            tzinfo=ZoneInfo("Europe/Oslo"))
+            if slot > now:
+                return slot.isoformat()
+        day = day + timedelta(days=1)
+    return None
 
 
 def _ext_for_mime(mime):
@@ -655,10 +716,16 @@ def _render_one(album_folder_id, test_seconds, drive, uploader=None,
     return log
 
 
-def _anthem_impl(root_folder_id, country, test_seconds, progress=None):
-    """Render one national anthem video. Returns the render log dict."""
+def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
+                 publish_at=None):
+    """Render one national anthem video. Returns the render log dict.
+
+    publish_at (ISO, Oslo) uploads the video as private with publishAt
+    set — YouTube publishes it automatically (7-day buffer mode).
+    """
     import os
     import tempfile
+    from datetime import timedelta
     from worker.integrations import commons_client
     from worker.integrations import drive_client
     from worker.integrations import youtube_client
@@ -675,12 +742,6 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None):
     queue, queue_fid = _read_or_create(
         drive, anthems_id, ANTHEM_QUEUE_FILE, {})
     done = queue.get("done", {})
-
-    if not country:
-        today = _oslo_today()
-        if done and max(done.values()) == today:
-            return {"skipped": True,
-                    "reason": "anthem already rendered today (%s)" % today}
 
     catalog = _load_anthem_catalog(drive, anthems_id)
     anthems = [
@@ -868,7 +929,8 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None):
                               "country": country_name})
                 uploader = youtube_client.YouTubeUploader()
                 res = uploader.upload_video(
-                    out_path, meta["title"], meta["description"], meta["tags"])
+                    out_path, meta["title"], meta["description"], meta["tags"],
+                    publish_at=publish_at)
                 log["youtube_uploaded"] = True
                 log["youtube_video_id"] = res.get("id")
                 # per-country playlist (Sigurd, 01.12.2026): find or create
@@ -898,6 +960,30 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None):
     log_file = drive.upload_json(
         anthems_id, ANTHEM_LOG_PREFIX + target["title"] + ".json", log)
     log["render_log_id"] = log_file["id"]
+
+    # scheduled upload (7-day buffer mode): record the slot
+    if log.get("youtube_uploaded") and publish_at:
+        log["scheduled_publish_at"] = publish_at
+        sched, sched_fid = _read_schedule(drive, anthems_id)
+        entries = sched.get("entries") or []
+        entries.append({
+            "key": target["key"],
+            "title": meta["title"],
+            "youtube_video_id": log["youtube_video_id"],
+            "publish_at": publish_at,
+        })
+        cutoff = _oslo_now() - timedelta(days=14)
+        sched["entries"] = [
+            e for e in entries
+            if (_parse_iso(e.get("publish_at")) or _oslo_now()) > cutoff
+        ]
+        _write_json(drive, anthems_id, SCHEDULE_FILE, sched, sched_fid)
+
+    # quota failure: leave the item undone so the next run retries it
+    err = str(log.get("youtube_error") or "")
+    if "quota" in err.lower():
+        log["queue_note"] = "not marked done: quota — next run retries"
+        return log
 
     queue["done"] = done
     queue["done"][target["key"]] = _oslo_today()
@@ -1061,8 +1147,30 @@ async def youtube_retry_activity(job: dict) -> dict:
 
 
 @activity(start_to_close_timeout=timedelta(minutes=30), retry_policy_max_attempts=2)
-async def anthem_activity(root_folder_id: str, country: str = "", test_seconds: int = 0) -> dict:
-    return await asyncio.to_thread(_anthem_impl, root_folder_id, country, test_seconds, progress=_hb)
+async def anthem_activity(root_folder_id: str, country: str = "", test_seconds: int = 0, publish_at: str = "") -> dict:
+    return await asyncio.to_thread(_anthem_impl, root_folder_id, country,
+                                   test_seconds, progress=_hb,
+                                   publish_at=publish_at or None)
+
+
+def _buffer_status_impl(root_folder_id):
+    """Count the live 7-day buffer and compute the next free slot."""
+    from worker.integrations import drive_client
+    drive = drive_client.DriveWriter()
+    anthems_id = _ensure_child_folder(drive, root_folder_id, ANTHEM_FOLDER_NAME)
+    sched, _fid = _read_schedule(drive, anthems_id)
+    n = _scheduled_future_count(sched)
+    return {
+        "scheduled_future": n,
+        "missing": max(0, SCHEDULE_TARGET_DAYS - n),
+        "next_slot": _next_publish_slot(sched),
+        "target_days": SCHEDULE_TARGET_DAYS,
+    }
+
+
+@activity(start_to_close_timeout=timedelta(minutes=10), retry_policy_max_attempts=2)
+async def buffer_status_activity(root_folder_id: str) -> dict:
+    return await asyncio.to_thread(_buffer_status_impl, root_folder_id)
 
 
 # ----------------------------------------------------------------- workflow
@@ -1103,12 +1211,32 @@ class RenderAlbumVideo:
         for job in found["to_upload"]:
             results["youtube"].append(await youtube_retry_activity(job))
 
-        # daily anthem only if this run published no new video at all
-        new_videos = [
-            r for r in results["rendered"] if not r.get("skipped")
-        ] + results["youtube"]
-        if not new_videos:
+        # 7-day scheduled buffer (Sigurd, 01.12): keep the channel 7
+        # videos ahead; refill from the anthem/song queue when short,
+        # idle when full. Explicit country = direct order, bypasses it.
+        if params.country:
             results["anthem"] = await anthem_activity(
-                params.root_folder_id, params.country
+                params.root_folder_id, params.country, params.test_seconds
             )
+            return results
+
+        refill = []
+        for _ in range(MAX_SCHEDULED_RENDERS_PER_RUN):
+            status = await buffer_status_activity(params.root_folder_id)
+            results["buffer"] = {
+                "scheduled_future": status["scheduled_future"],
+                "missing": status["missing"],
+                "target_days": status["target_days"],
+            }
+            if status["missing"] <= 0 or not status["next_slot"]:
+                break
+            res = await anthem_activity(
+                params.root_folder_id, "", 0, status["next_slot"]
+            )
+            refill.append(res)
+            if res.get("skipped"):
+                break
+            if "quota" in str(res.get("youtube_error") or "").lower():
+                break
+        results["scheduled_refill"] = refill
         return results

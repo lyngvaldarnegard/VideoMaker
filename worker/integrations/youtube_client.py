@@ -70,8 +70,17 @@ class YouTubeUploader:
     # ------------------------------------------------------------- uploads
 
     def upload_video(self, path, title, description, tags,
-                     category_id="10", privacy="public"):
+                     category_id="10", privacy="public", publish_at=None):
         total = os.path.getsize(path)
+        status = {
+            "privacyStatus": privacy,
+            "selfDeclaredMadeForKids": False,
+        }
+        if publish_at:
+            # scheduled publishing: private now, YouTube publishes at the
+            # given ISO 8601 moment (Sigurd, 01.12: 7-day buffer mode)
+            status["privacyStatus"] = "private"
+            status["publishAt"] = publish_at
         metadata = {
             "snippet": {
                 "title": title,
@@ -79,10 +88,7 @@ class YouTubeUploader:
                 "tags": tags,
                 "categoryId": category_id,
             },
-            "status": {
-                "privacyStatus": privacy,
-                "selfDeclaredMadeForKids": False,
-            },
+            "status": status,
         }
         r = self.session.post(
             UPLOAD_URL,
