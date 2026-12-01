@@ -5,8 +5,9 @@ One workflow, four modes:
     no Drive/YouTube/Pexels access needed.
   - scan: walk the Drive album tree; render albums that carry a
     RENDER.json marker but no video yet; retry YouTube uploads for
-    rendered albums whose upload failed (e.g. quota). If the scan
-    produced no new video at all, render the day's national anthem.
+    rendered albums whose upload failed (e.g. quota). Then refill the
+    7-day scheduled buffer (SCHEDULE.json): render + schedule
+    anthem/song uploads at the next free 12:00 Oslo slots.
   - render_album: render one explicit album folder (marker or
     markerless WAV folder).
   - anthem: render one explicit country's national anthem, or the
@@ -18,8 +19,10 @@ render is SKIPPED with a reason, never rendered as a still.
 
 Deliverable order per binding spec: MP4 -> Drive folder FIRST
 (quota-independent archive), then YouTube (best effort, retried on
-later runs). One video per day total: an album render or a successful
-YouTube retry counts as the day's video and suppresses the anthem.
+later runs). Scheduling model (Sigurd, 01.12): the channel always
+keeps SCHEDULE_TARGET_DAYS videos scheduled ahead via publishAt;
+each scan renders up to MAX_SCHEDULED_RENDERS_PER_RUN queue items
+until the buffer is full.
 
 NOTE: this module is loaded inside the workflow sandbox. Every import
 that touches the outside world (requests, google, subprocess, file
@@ -717,7 +720,7 @@ def _render_one(album_folder_id, test_seconds, drive, uploader=None,
 
 
 def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
-                 publish_at=None):
+                 publish_at=None, skip_keys=None):
     """Render one national anthem video. Returns the render log dict.
 
     publish_at (ISO, Oslo) uploads the video as private with publishAt
@@ -768,8 +771,9 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
         # GDP order (largest economy first), famous songs interleaved
         # one per three anthems; see _anthem_queue_order
         order = _anthem_queue_order(anthems, songs)
+        skip = set(skip_keys or [])
         for item in order:
-            if item["key"] in done:
+            if item["key"] in done or item["key"] in skip:
                 continue
             target = item
             break
@@ -808,14 +812,16 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
     except Exception as exc:  # noqa: BLE001 - skip, keep the queue moving
         return {"skipped": True,
                 "reason": "audio fetch failed: %s" % exc,
-                "country": country_name}
+                "country": country_name,
+                "key": target["key"]}
 
     audio_seconds = probe_duration_seconds(audio_dest) \
         or audio_info.get("duration_seconds") or 0
     if audio_seconds < 20:
         return {"skipped": True,
                 "reason": "anthem audio too short (%.0fs)" % audio_seconds,
-                "country": country_name}
+                "country": country_name,
+                "key": target["key"]}
 
     try:
         if override_clip is not None and not test_seconds:
@@ -876,7 +882,8 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
     except Exception as exc:  # noqa: BLE001 - skip, never still-fallback
         return {"skipped": True,
                 "reason": "footage pipeline failed: %s" % exc,
-                "country": country_name}
+                "country": country_name,
+                "key": target["key"]}
 
     meta = _anthem_metadata(target, audio_info)
     log = {
@@ -1147,10 +1154,11 @@ async def youtube_retry_activity(job: dict) -> dict:
 
 
 @activity(start_to_close_timeout=timedelta(minutes=30), retry_policy_max_attempts=2)
-async def anthem_activity(root_folder_id: str, country: str = "", test_seconds: int = 0, publish_at: str = "") -> dict:
+async def anthem_activity(root_folder_id: str, country: str = "", test_seconds: int = 0, publish_at: str = "", skip_keys=None) -> dict:
     return await asyncio.to_thread(_anthem_impl, root_folder_id, country,
                                    test_seconds, progress=_hb,
-                                   publish_at=publish_at or None)
+                                   publish_at=publish_at or None,
+                                   skip_keys=skip_keys or None)
 
 
 def _buffer_status_impl(root_folder_id):
@@ -1220,8 +1228,15 @@ class RenderAlbumVideo:
             )
             return results
 
+        # 01.12 fix (Sigurd's order): a single failed item no longer
+        # kills the refill. Per-item failures (key present) advance to
+        # the next queue item; systemic failures (no key: credentials,
+        # footage, rate-limit) stop after 3 consecutive skips.
         refill = []
-        for _ in range(MAX_SCHEDULED_RENDERS_PER_RUN):
+        skip_keys = []
+        failures = 0
+        successes = 0
+        while successes < MAX_SCHEDULED_RENDERS_PER_RUN and failures < 3:
             status = await buffer_status_activity(params.root_folder_id)
             results["buffer"] = {
                 "scheduled_future": status["scheduled_future"],
@@ -1231,11 +1246,17 @@ class RenderAlbumVideo:
             if status["missing"] <= 0 or not status["next_slot"]:
                 break
             res = await anthem_activity(
-                params.root_folder_id, "", 0, status["next_slot"]
+                params.root_folder_id, "", 0, status["next_slot"],
+                skip_keys=skip_keys or None,
             )
             refill.append(res)
             if res.get("skipped"):
-                break
+                failures += 1
+                if res.get("key"):
+                    skip_keys.append(res["key"])
+                continue
+            failures = 0
+            successes += 1
             if "quota" in str(res.get("youtube_error") or "").lower():
                 break
         results["scheduled_refill"] = refill
