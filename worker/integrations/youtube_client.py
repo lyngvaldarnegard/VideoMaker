@@ -23,6 +23,7 @@ PLAYLIST_SCOPE = "https://www.googleapis.com/auth/youtube.force-https"
 UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
 PLAYLISTS_URL = "https://www.googleapis.com/youtube/v3/playlists"
 PLAYLIST_ITEMS_URL = "https://www.googleapis.com/youtube/v3/playlistItems"
+THUMBNAILS_URL = "https://www.googleapis.com/upload/youtube/v3/thumbnails/set"
 CHUNK = 64 * 1024 * 1024
 
 
@@ -224,6 +225,62 @@ class YouTubeUploader:
         )
         return body["id"]
 
+    # ----------------------------------------------------------- thumbnails
+
+    def set_thumbnail(self, video_id, image_path):
+        """Set a custom thumbnail (Sigurd, 01.12.2026: images are wanted
+        as thumbnails). Same youtube.force-https scope as playlists, so
+        the same re-consent covers both. The channel must also be
+        allowed custom thumbnails; failures stay best-effort and are
+        logged by the caller.
+        """
+        from google.auth.exceptions import RefreshError
+
+        size = os.path.getsize(image_path)
+        if size > 2 * 1024 * 1024:
+            raise YouTubeError(
+                "thumbnail too large (%d bytes, max 2MB)" % size)
+        if image_path.lower().endswith(".png"):
+            mime = "image/png"
+        elif image_path.lower().endswith((".jpg", ".jpeg")):
+            mime = "image/jpeg"
+        else:
+            raise YouTubeError("thumbnail must be PNG or JPG: %s" % image_path)
+        with open(image_path, "rb") as f:
+            data = f.read()
+        try:
+            r = self._pl_session().post(
+                THUMBNAILS_URL,
+                params={"videoId": video_id},
+                headers={"Content-Type": mime},
+                data=data,
+                timeout=120,
+            )
+        except RefreshError as exc:
+            raise PlaylistScopeMissing(
+                "the YouTube refresh token must be re-consented with "
+                "the youtube.force-https scope (%s)" % exc
+            )
+        if r.status_code in (200, 201):
+            return True
+        reason = ""
+        try:
+            reason = r.json()["error"]["errors"][0]["reason"]
+        except Exception:
+            pass
+        if r.status_code in (400, 401, 403) and reason in (
+            "insufficientPermissions", "insufficientAccess",
+            "unauthorized",
+        ):
+            raise PlaylistScopeMissing(
+                "thumbnail call failed (%s %s): the YouTube refresh "
+                "token must be re-consented with the "
+                "youtube.force-https scope" % (r.status_code, reason)
+            )
+        raise YouTubeError(
+            "thumbnail call failed: %s %s" % (r.status_code, r.text[:400])
+        )
+
 
 def _error_reason(body):
     try:
@@ -241,4 +298,10 @@ def describe_error(exc) -> str:
 def describe_playlist_error(exc) -> str:
     if isinstance(exc, PlaylistScopeMissing):
         return "playlist scope missing: %s" % exc
+    return "error: %s" % exc
+
+
+def describe_thumbnail_error(exc) -> str:
+    if isinstance(exc, PlaylistScopeMissing):
+        return "thumbnail scope missing: %s" % exc
     return "error: %s" % exc

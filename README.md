@@ -50,6 +50,16 @@ Two video types, one upload per day:
    - Same deliverable order: MP4 to Drive `Anthems/` first, then
      YouTube best-effort, then `ANTHEM_RENDER - <Title>.json` log.
 
+**Custom thumbnails** (Sigurd, 01.12.2026: images as thumbnails): after
+a successful YouTube upload the workflow sets a 1280x720 custom
+thumbnail via `thumbnails.set` — album videos use the album folder's own
+cover image (any image file named like cover/artwork/front), else the
+procedural theme gradient PNG; anthem/song videos use a deterministic
+per-country gradient; retried uploads get the same treatment. Needs the
+`youtube.force-https` scope (same re-consent as playlists) and a channel
+allowed custom thumbnails. Best effort: failures are logged as
+`youtube_thumbnail_error` and never block the upload.
+
 **Binding rule:** every video is real moving footage. If footage is
 unavailable (no API key, no search results), the render is SKIPPED
 with a reason — never rendered as a still image or slideshow.
@@ -91,7 +101,7 @@ baroque, chiptune).
 |--------------------|----------------------|--------------------------------------------|
 | `gdrive_sa_json`    | `GDRIVE_SA_JSON`     | Google service-account JSON, Drive scope. Share the album folder tree with the SA email. Reads only. |
 | `drive_refresh_token` | `DRIVE_REFRESH_TOKEN` | OAuth refresh token as the human user, drive scope. ALL writes go through this (Google blocks SA-owned files). |
-| `youtube_refresh_token` | `YOUTUBE_REFRESH_TOKEN` | OAuth refresh token of the channel owner (youtube.upload scope). For per-country playlists, re-consent with youtube.upload + youtube.force-https and update this secret. |
+| `youtube_refresh_token` | `YOUTUBE_REFRESH_TOKEN` | OAuth refresh token of the channel owner (youtube.upload scope). For per-country playlists and custom thumbnails, re-consent with youtube.upload + youtube.force-https and update this secret. |
 | `youtube_client_id` | `YOUTUBE_CLIENT_ID`  | OAuth client ID.                           |
 | `youtube_client_secret` | `YOUTUBE_CLIENT_SECRET` | OAuth client secret.                |
 | `pexels_api_key`    | `PEXELS_API_KEY`     | Free Pexels API key (pexels.com/api). Optional: Pexels has paused new key issuance; used only if you already hold a key. |

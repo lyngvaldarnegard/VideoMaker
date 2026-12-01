@@ -178,6 +178,42 @@ def _mp4s(children):
     return [c for c in children if c["name"].lower().endswith(".mp4")]
 
 
+def _cover_image_file(children):
+    """Best-effort album cover for the YouTube thumbnail (Sigurd,
+    01.12.2026: images are wanted as thumbnails): an image file in the
+    album folder named like a cover. None -> caller falls back to the
+    theme gradient PNG."""
+    for c in children or []:
+        mime = (c.get("mimeType") or "").lower()
+        if mime not in ("image/png", "image/jpeg", "image/jpg"):
+            continue
+        name = (c.get("name") or "").lower()
+        if "cover" in name or "artwork" in name or "front" in name:
+            return c
+    return None
+
+
+def _write_thumbnail(workdir, seed, theme, children=None, drive=None):
+    """Materialise a 1280x720 thumbnail PNG in workdir: the album's own
+    cover image when the folder has one, else the procedural gradient.
+    Returns (path, source)."""
+    import os
+    from worker.rendering import cover
+
+    thumb = os.path.join(workdir, "thumb.png")
+    if children is not None and drive is not None:
+        cover_file = _cover_image_file(children)
+        if cover_file is not None:
+            try:
+                drive.download_file(cover_file["id"], thumb)
+                if os.path.getsize(thumb) > 0:
+                    return thumb, "cover"
+            except Exception:  # noqa: BLE001 - gradient fallback
+                pass
+    cover.write_gradient_png(thumb, theme or "default", seed)
+    return thumb, "gradient"
+
+
 def _ordered(wavs, marker):
     if not wavs:
         return []
@@ -543,6 +579,16 @@ def _render_one(album_folder_id, test_seconds, drive, uploader=None):
             )
             log["youtube_uploaded"] = True
             log["youtube_video_id"] = res.get("id")
+            # custom thumbnail (Sigurd, 01.12.2026): the album's own
+            # cover image, else the theme gradient — best effort
+            try:
+                thumb, source = _write_thumbnail(
+                    workdir, album_name, theme, children, drive)
+                uploader.set_thumbnail(res.get("id"), thumb)
+                log["youtube_thumbnail"] = source
+            except Exception as exc:  # noqa: BLE001 - logged, not fatal
+                log["youtube_thumbnail_error"] = (
+                    youtube_client.describe_thumbnail_error(exc))
         except Exception as exc:  # noqa: BLE001 - recorded, never fatal here
             log["youtube_uploaded"] = False
             log["youtube_error"] = youtube_client.describe_error(exc)
@@ -715,6 +761,16 @@ def _anthem_impl(root_folder_id, country, test_seconds):
             except Exception as exc:  # noqa: BLE001 - best effort, logged
                 log["youtube_playlist_error"] = (
                     youtube_client.describe_playlist_error(exc))
+            # custom thumbnail (Sigurd, 01.12.2026): deterministic
+            # per-country gradient — best effort
+            try:
+                thumb, source = _write_thumbnail(
+                    workdir, country_name, "default")
+                uploader.set_thumbnail(res.get("id"), thumb)
+                log["youtube_thumbnail"] = source
+            except Exception as exc:  # noqa: BLE001 - logged, not fatal
+                log["youtube_thumbnail_error"] = (
+                    youtube_client.describe_thumbnail_error(exc))
         except Exception as exc:  # noqa: BLE001 - recorded, retried manually
             log["youtube_error"] = youtube_client.describe_error(exc)
     else:
@@ -829,6 +885,22 @@ def _yt_retry_impl(job):
     info = drive.read_json(job["render_log_id"])
     info["youtube_uploaded"] = True
     info["youtube_video_id"] = res.get("id")
+    # custom thumbnail (Sigurd, 01.12.2026): album cover from the
+    # folder if present, else the gradient — best effort, logged
+    thumbnail = None
+    try:
+        try:
+            children = drive.list_children(job["folder_id"])
+        except Exception:  # noqa: BLE001 - folder may be gone; gradient
+            children = None
+        thumb, thumbnail = _write_thumbnail(
+            workdir, job.get("album", "Album"),
+            (info.get("theme") or "default"), children, drive)
+        uploader.set_thumbnail(res.get("id"), thumb)
+        info["youtube_thumbnail"] = thumbnail
+    except Exception as exc:  # noqa: BLE001 - upload already succeeded
+        info["youtube_thumbnail_error"] = (
+            youtube_client.describe_thumbnail_error(exc))
     drive.update_json(job["render_log_id"], info)
     return {"folder_id": job["folder_id"], "album": job["album"],
             "youtube_video_id": res.get("id")}
