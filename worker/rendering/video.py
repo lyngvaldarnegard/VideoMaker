@@ -67,6 +67,63 @@ def probe_duration_seconds(path) -> float:
     return float(proc.stdout.strip())
 
 
+def verify_render(mp4_path, expected_duration=None, max_black_fraction=0.005):
+    """Post-render self-check (Sigurd, 02.12.2026): the run verifies its
+    OWN output before it may be uploaded or marked done.
+
+    Catches, deterministically and for free:
+    - fade/transition-to-black at cuts: blackdetect over the WHOLE video
+      (hard cuts have ~zero black frames; a 0.5 s fade per cut lights up)
+    - silent / near-silent final audio: volumedetect on the rendered MP4
+    - duration drift vs the source audio
+    Returns {ok, reasons, duration, black_fraction, mean_volume_db,
+    max_volume_db}."""
+    import re
+    dur = probe_duration_seconds(mp4_path)
+    reasons = []
+    if expected_duration:
+        try:
+            if abs(dur - float(expected_duration)) > 1.5:
+                reasons.append("duration %.1fs != expected %.1fs"
+                               % (dur, float(expected_duration)))
+        except (TypeError, ValueError):
+            pass
+    proc = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-i", mp4_path,
+         "-vf", "blackdetect=d=0.05:pix_th=0.10", "-an", "-f", "null", "-"],
+        capture_output=True, text=True,
+    )
+    black = 0.0
+    bstart = None
+    for m in re.finditer(r"black_(start|end):\s*([\d.]+)", proc.stderr or ""):
+        if m.group(1) == "start":
+            bstart = float(m.group(2))
+        elif bstart is not None:
+            black += max(0.0, float(m.group(2)) - bstart)
+            bstart = None
+    if bstart is not None:
+        black += max(0.0, dur - bstart)
+    frac = (black / dur) if dur > 0 else 1.0
+    if frac > max_black_fraction:
+        reasons.append("black/fade frames %.1f%% of video" % (100.0 * frac))
+    proc2 = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-i", mp4_path,
+         "-af", "volumedetect", "-f", "null", "-"],
+        capture_output=True, text=True,
+    )
+    err = proc2.stderr or ""
+    mean_m = re.search(r"mean_volume:\s*(-?[\d.]+)\s*dB", err)
+    max_m = re.search(r"max_volume:\s*(-?[\d.]+)\s*dB", err)
+    mean_db = float(mean_m.group(1)) if mean_m else -91.0
+    max_db = float(max_m.group(1)) if max_m else -91.0
+    if max_db <= -30.0 or mean_db <= -45.0:
+        reasons.append("final audio near-silent (mean %.1f dB, max %.1f dB)"
+                       % (mean_db, max_db))
+    return {"ok": not reasons, "reasons": reasons, "duration": dur,
+            "black_fraction": round(frac, 4),
+            "mean_volume_db": mean_db, "max_volume_db": max_db}
+
+
 def audio_qc(path, max_silent_fraction=0.5, min_mean_db=-45.0,
              min_max_db=-30.0) -> dict:
     """Lightweight "listen" check for a downloaded audio clip (Sigurd,
