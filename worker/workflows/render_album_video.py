@@ -188,8 +188,13 @@ ANTHEM_CATALOG_OVERRIDES = {
 # SCHEDULE_TARGET_DAYS videos scheduled ahead (publishAt). When the
 # buffer is short, the scan refills it from the anthem/song queue; when
 # full, scans idle. Replaces the old one-video-per-day rule.
+# Sigurd, 02.12 PUSH MODE: the channel is unverified until ~January, so
+# the buffer is widened to cover December + January with national
+# anthems at full speed (one publishAt slot per day). After the channel
+# is phone-verified (youtube.com/verify), revert SCHEDULE_TARGET_DAYS
+# to 10 — the old buffer+albums routine.
 SCHEDULE_FILE = "SCHEDULE.json"
-SCHEDULE_TARGET_DAYS = 10
+SCHEDULE_TARGET_DAYS = 65
 SCHEDULE_PUBLISH_HOUR = 12          # Oslo, per scheduled slot
 MAX_SCHEDULED_RENDERS_PER_RUN = 4   # quota safety per scan run
 ANTHEM_CATALOG_MAX_AGE_SECONDS = 7 * 86400
@@ -433,7 +438,7 @@ def _next_publish_slot(sched, now=None):
         if pub is not None:
             taken.add(pub.date())
     day = now.date()
-    for _ in range(60):
+    for _ in range(120):
         if day not in taken:
             slot = datetime(day.year, day.month, day.day,
                             SCHEDULE_PUBLISH_HOUR, 0, 0,
@@ -1481,22 +1486,20 @@ class RenderAlbumVideo:
             "rendered": [],
             "youtube": [],
         }
-        # Sigurd, 02.12: focus on the national anthems — do not spend
-        # runs rendering (unpublishable, >15 min) albums while anthem
-        # queue items are still pending.
+        # Sigurd, 02.12 PUSH MODE (unverified until ~January): national
+        # anthems at full speed AND finish the albums that are already
+        # written (folders with a RENDER.json marker). The pipeline never
+        # starts new albums itself — only marked folders render. After
+        # verification, revert to deferring albums while anthems are
+        # pending (see git history).
         pending = await anthem_queue_pending_activity(params.root_folder_id)
-        if pending and not params.test_seconds:
-            results["albums_deferred"] = {
-                "pending_anthems": pending,
-                "albums_skipped": len(found["to_render"]),
-            }
-        else:
-            for album in found["to_render"][: max(0, params.max_albums)]:
-                results["rendered"].append(
-                    await render_album_activity(
-                        album["folder_id"], params.test_seconds
-                    )
+        results["pending_anthems"] = pending
+        for album in found["to_render"][: max(0, params.max_albums)]:
+            results["rendered"].append(
+                await render_album_activity(
+                    album["folder_id"], params.test_seconds
                 )
+            )
         if params.test_seconds:
             return results
         for job in found["to_upload"]:
@@ -1541,7 +1544,10 @@ class RenderAlbumVideo:
                 continue
             failures = 0
             successes += 1
-            if "quota" in str(res.get("youtube_error") or "").lower():
+            # stop the refill when YouTube throttles us (daily quota or
+            # the unverified-account upload limit); the next scan retries
+            yerr = str(res.get("youtube_error") or "").lower()
+            if "quota" in yerr or "uploadlimit" in yerr:
                 break
         results["scheduled_refill"] = refill
         return results
