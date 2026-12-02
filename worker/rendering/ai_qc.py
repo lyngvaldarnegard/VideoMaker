@@ -90,8 +90,15 @@ def _key_from_drive():
         dc.download_file(target["id"], dest)
         with open(dest, encoding="utf-8", errors="ignore") as fh:
             text = fh.read()
-        m = re.search(r"RECOMMENDED[^`\n]*`([^`]+)`", text)
-        key = m.group(1).strip() if m else ""
+        key = ""
+        for line in text.splitlines():
+            if "RECOMMENDED" in line:
+                cands = re.findall(r"`([^`]+)`", line)
+                cands = [c.strip() for c in cands
+                         if re.fullmatch(r"[A-Za-z0-9_-]{16,}", c.strip())]
+                if cands:
+                    key = cands[-1]
+                break
         _DRIVE_KEY_CACHE = key
         return key
     except Exception:
