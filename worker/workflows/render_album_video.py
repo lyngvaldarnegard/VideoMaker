@@ -345,34 +345,29 @@ FRENCH_PATRIOTIC_SONGS = [
 # Commons presence that were missing from the list, the USSR and GDR
 # anthems, Bella Ciao, and ALL Internationale translations found as
 # audio files on the Wikipedia article / Commons (verified PD/CC via
-# the Commons API 02.12.2026). Songs with "audio_override" use a Drive
-# file of exactly that name in the Anthems folder instead of Commons
-# (Sigurd's own downloads: ussr_eng.mp3, Auferstanden instrumental,
-# Marc Ogeret L'Internationale, German Internationale).
+# the Commons API 02.12.2026). BINDING RULE (Sigurd, 02.12): only
+# Commons-verified freely licensed audio is used — Sigurd's own
+# downloads (ussr_eng.mp3, Auferstanden instrumental, Marc Ogeret,
+# German Internationale) are NOT verified copyright-free and are NOT used;
+# no Commons-verified English USSR anthem or Swedish Bella Ciao exists,
+# so those entries are dropped. "audio_override" remains supported for
+# future Commons-sourced Drive files with an exact name.
 FAMOUS_SONGS_EXTRA = [
     # --- USSR / GDR anthems (Sigurd, 02.12) ---
     {
+        # Commons file linked on the Wikipedia article (PD verified).
+        # No Commons-verified ENGLISH recording exists (checked 02.12),
+        # so per Sigurd's rule there is no English entry.
         "key": "State Anthem of the USSR",
         "country": "Soviet Union",
-        "subtitle": "Soviet national anthem 1944, vocal",
-        "audio_file": "File:Anthem of USSR - 1943.ogg",
+        "subtitle": "Soviet national anthem, 1944 Stalinist lyrics (PD)",
+        "audio_file": "File:Gimn Sovetskogo Soyuza (1944 Stalinist lyrics).oga",
     },
     {
-        # English version sung by a US singer — Sigurd's own download
-        # (ussr_eng.mp3) copied into the Anthems folder.
-        "key": "State Anthem of the USSR (English)",
-        "country": "Soviet Union",
-        "subtitle": "Soviet anthem in English, US singer (Sigurd's recording)",
-        "audio_file": "File:__drive_override_only__.ogg",
-        "audio_override": "Soviet Union (English) - audio.mp3",
-    },
-    {
-        # GDR anthem — Sigurd's instrumental download overrides Commons.
         "key": "Auferstanden aus Ruinen (GDR anthem)",
         "country": "East Germany",
-        "subtitle": "Anthem of East Germany (Sigurd's recording)",
+        "subtitle": "Anthem of East Germany, vocal (PD)",
         "audio_file": "File:Auferstanden Aus Ruinen (Vocal).ogg",
-        "audio_override": "East Germany - audio.ogg",
     },
     # --- Bella Ciao (Sigurd, 02.12) ---
     {
@@ -381,25 +376,13 @@ FAMOUS_SONGS_EXTRA = [
         "subtitle": "Italian partisan song",
         "audio_file": "File:Bella ciao, Representative Orchestra of Serbian Guards (ROG).ogg",
     },
-    {
-        # Swedish version Sigurd likes: drop the file into the Anthems
-        # folder as exactly "Bella Ciao (Swedish) - audio.mp3"; until
-        # then this item stays skipped (no Commons fallback on purpose).
-        "key": "Bella Ciao (Swedish)",
-        "country": "Sweden",
-        "subtitle": "Swedish version of Bella Ciao (Sigurd's pick)",
-        "audio_file": "File:__drive_override_only__.ogg",
-        "audio_override": "Bella Ciao (Swedish) - audio.mp3",
-    },
     # --- The Internationale, all translations with audio on Wikipedia/Commons ---
     {"key": "The Internationale (French)", "country": "France",
-     "subtitle": "Original French version (Marc Ogeret, Sigurd's recording)",
-     "audio_file": "File:L'internationale.ogg",
-     "audio_override": "L'Internationale (French, Marc Ogeret) - audio.mp3"},
+     "subtitle": "Original French version (PD recording)",
+     "audio_file": "File:L'internationale.ogg"},
     {"key": "The Internationale (German)", "country": "Germany",
-     "subtitle": "German version (Sigurd's recording)",
-     "audio_file": "File:Internationale-de.ogg",
-     "audio_override": "Die Internationale (German) - audio.mp3"},
+     "subtitle": "German version (PD recording)",
+     "audio_file": "File:Internationale-de.ogg"},
     {"key": "The Internationale (Dutch)", "country": "Netherlands",
      "subtitle": "Dutch version, oldest recording 1925",
      "audio_file": "File:De Internationale (oudste opname 1925).ogg"},
