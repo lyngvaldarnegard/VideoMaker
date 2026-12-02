@@ -532,7 +532,7 @@ FAMOUS_SONGS_EXTRA = [
 
 
 class RenderParams(BaseModel):
-    mode: str = "scan"              # selftest | scan | render_album | anthem
+    mode: str = "scan"              # selftest | scan | render_album | anthem | review_upload
     root_folder_id: str = ""        # AI Music root, for scan and anthem
     album_folder_id: str = ""       # explicit album, for render_album
     country: str = ""               # explicit country or song, for anthem ("" = next in queue)
@@ -1631,6 +1631,29 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
     log["drive_file_name"] = up.get("name")
     log["youtube_uploaded"] = False
 
+    # Sigurd, 02.12.2026: in buffer mode NOTHING is uploaded to YouTube
+    # before the 2-hourly automation run has reviewed the dumped frames
+    # (ANTHEM_QC - *.jpg) and written review[key]="ok" into
+    # ANTHEM_QUEUE.json. review_upload mode then publishes it.
+    if publish_at:
+        _nf = _dump_qc_frames(drive, anthems_id, out_path, target["title"],
+                              audio_seconds, workdir)
+        log["qc_frames"] = _nf
+        log["held_for_review"] = True
+        log_file = drive.upload_json(
+            anthems_id, ANTHEM_LOG_PREFIX + target["title"] + ".json", log)
+        log["render_log_id"] = log_file["id"]
+        queue["pending_review"] = queue.get("pending_review") or {}
+        queue["pending_review"][target["key"]] = {
+            "render_log_id": log_file["id"],
+            "drive_file_id": up["id"],
+            "title": meta["title"],
+            "country": country_name,
+            "frames": _nf,
+        }
+        _write_json(drive, anthems_id, ANTHEM_QUEUE_FILE, queue, queue_fid)
+        return log
+
     if youtube_client.credentials_available():
         if float(audio_seconds or 0) > MAX_YT_UPLOAD_SECONDS:
             # paused (Sigurd, 01.12): too long for the unverified channel
@@ -1928,6 +1951,11 @@ async def buffer_status_activity(root_folder_id: str) -> dict:
     return await asyncio.to_thread(_buffer_status_impl, root_folder_id)
 
 
+@activity(start_to_close_timeout=timedelta(minutes=30), retry_policy_max_attempts=2)
+async def review_upload_activity(root_folder_id: str) -> dict:
+    return await asyncio.to_thread(_review_upload_impl, root_folder_id)
+
+
 def _anthem_queue_pending_impl(root_folder_id):
     """Count anthem/song queue items not yet rendered."""
     from worker.integrations import drive_client
@@ -1950,6 +1978,124 @@ async def anthem_queue_pending_activity(root_folder_id: str) -> int:
     return await asyncio.to_thread(_anthem_queue_pending_impl, root_folder_id)
 
 
+def _dump_qc_frames(drive, anthems_id, mp4_path, title, duration, workdir, n=12):
+    """Sigurd, 02.12.2026: dump evenly spaced frames of the finished
+    render to Drive so the 2-hourly automation run (Vibe, native vision,
+    NO paid API) can review the actual video before it is published."""
+    import os
+    import subprocess
+    from worker.rendering.video import probe_duration_seconds
+    dur = duration or probe_duration_seconds(mp4_path)
+    step = max(1, int(float(dur) / max(1, n)))
+    frames_dir = os.path.join(workdir, "qc_frames")
+    os.makedirs(frames_dir, exist_ok=True)
+    pat = os.path.join(frames_dir, "f_%03d.jpg")
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", mp4_path,
+         "-vf", "select='not(mod(n\\,%d))',scale=640:-2" % step,
+         "-vsync", "vfr", "-q:v", "4", pat],
+        capture_output=True, text=True, check=True)
+    count = 0
+    for fn in sorted(os.listdir(frames_dir)):
+        if not fn.endswith(".jpg"):
+            continue
+        count += 1
+        drive.upload_resumable(
+            anthems_id, "ANTHEM_QC - %s - %02d.jpg" % (title, count),
+            os.path.join(frames_dir, fn), "image/jpeg")
+    return count
+
+
+def _review_upload_impl(root_folder_id):
+    """Sigurd, 02.12.2026: publish ONLY what the 2-hourly run reviewed
+    ok. Reads ANTHEM_QUEUE.json pending_review + review verdicts; approved
+    renders are uploaded to YouTube (private + publishAt at the next free
+    live slot), recorded in SCHEDULE.json and marked done. Keys the run
+    rejected (qc_failures) are dropped from pending_review."""
+    import os
+    import tempfile
+    from worker.integrations import drive_client
+    from worker.integrations import youtube_client
+    drive = drive_client.DriveWriter()
+    anthems_id = _ensure_child_folder(drive, root_folder_id, ANTHEM_FOLDER_NAME)
+    queue, queue_fid = _read_or_create(drive, anthems_id, ANTHEM_QUEUE_FILE, {})
+    pending = queue.get("pending_review") or {}
+    review = queue.get("review") or {}
+    failures = queue.get("qc_failures") or {}
+    results = {"uploaded": [], "rejected_dropped": [], "still_pending": [],
+               "errors": []}
+    for key in list(pending.keys()):
+        if key in failures:
+            pending.pop(key)
+            results["rejected_dropped"].append(key)
+    if results["rejected_dropped"]:
+        _write_json(drive, anthems_id, ANTHEM_QUEUE_FILE, queue, queue_fid)
+    if not youtube_client.credentials_available():
+        results["youtube_credentials"] = False
+        return results
+    uploader = youtube_client.YouTubeUploader()
+    for key, item in list(pending.items()):
+        if review.get(key) != "ok":
+            results["still_pending"].append(key)
+            continue
+        if not item.get("drive_file_id"):
+            continue
+        sched, sched_fid, _yterr = _read_schedule_live(drive, anthems_id)
+        slot = _next_publish_slot(sched)
+        if not slot:
+            results["no_free_slot"] = True
+            break
+        workdir = tempfile.mkdtemp(prefix="review-upload-")
+        mp4_path = os.path.join(workdir, "anthem.mp4")
+        drive.download_file(item["drive_file_id"], mp4_path)
+        log = {}
+        if item.get("render_log_id"):
+            try:
+                log = drive.read_json(item["render_log_id"]) or {}
+            except Exception:
+                log = {}
+        meta = log.get("youtube") or {}
+        try:
+            res = uploader.upload_video(
+                mp4_path, meta.get("title") or item.get("title") or key,
+                meta.get("description") or "", meta.get("tags") or [],
+                publish_at=slot)
+        except Exception as exc:
+            results["errors"].append(
+                {"key": key, "error": youtube_client.describe_error(exc)})
+            continue
+        vid = res.get("id")
+        try:
+            playlist_id = uploader.ensure_playlist(item.get("country") or key)
+            uploader.add_to_playlist(playlist_id, vid)
+        except Exception:
+            pass
+        try:
+            _live = {v.get("video_id") for v in uploader.list_scheduled_videos()}
+            log["yt_verified"] = vid in _live
+        except Exception:
+            pass
+        log["youtube_uploaded"] = True
+        log["youtube_video_id"] = vid
+        log["scheduled_publish_at"] = slot
+        log["reviewed_by"] = "2h-run"
+        entries = sched.get("entries") or []
+        entries.append({"key": key,
+                        "title": meta.get("title") or item.get("title") or key,
+                        "youtube_video_id": vid, "publish_at": slot})
+        cutoff = _oslo_now() - timedelta(days=14)
+        sched["entries"] = [e for e in entries
+                            if (_parse_iso(e.get("publish_at")) or _oslo_now()) > cutoff]
+        _write_json(drive, anthems_id, SCHEDULE_FILE, sched, sched_fid)
+        queue.setdefault("done", {})[key] = _oslo_today()
+        pending.pop(key, None)
+        review.pop(key, None)
+        _write_json(drive, anthems_id, ANTHEM_QUEUE_FILE, queue, queue_fid)
+        results["uploaded"].append(
+            {"key": key, "video_id": vid, "publish_at": slot})
+    return results
+
+
 # ----------------------------------------------------------------- workflow
 
 @workflow.define(name="render_album_video", execution_timeout=timedelta(hours=6))
@@ -1969,7 +2115,11 @@ class RenderAlbumVideo:
                 params.root_folder_id, params.country, params.test_seconds
             )
 
-        # scan
+        if params.mode == "review_upload":
+            return await review_upload_activity(params.root_folder_id)
+
+        # scan (Sigurd, 02.12: publish reviewed items first, then refill)
+        review_res = await review_upload_activity(params.root_folder_id)
         found = await scan_activity(params.root_folder_id)
         results = {
             "to_render": len(found["to_render"]),
