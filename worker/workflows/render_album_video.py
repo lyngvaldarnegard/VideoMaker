@@ -307,9 +307,15 @@ FAMOUS_SONGS = [
     },
 ]
 
-# Bastille Day collection (Sigurd, 02.12.2026): a normal French anthem
-# video (stock footage — the colorized 1907 film idea is dropped) plus
-# French patriotic songs, queued with target_date so they render and
+# Bastille Day collection (Sigurd, 02.12.2026): the French anthem video
+# uses the FULL 1907 Pathé phono-cinéthéâtre film (Georges Mendel /
+# singer Jean Noté, Commons PD File:La Marseillaise (1907).webm) via the
+# Drive overrides "France - footage.mp4" + "France - audio.mp3" in the
+# Anthems folder — verified 02.12 (the 01.12 render paired the 162 s film
+# with a 79 s Commons ogg and showed only the first half). Pixabay stock
+# queries stay in the list for every other France item; a recipe with
+# clips takes precedence over the per-country override (see below).
+# French patriotic songs are queued with target_date so they render and
 # publish around 14 July 2027. Items with a target_date become eligible
 # only SCHEDULE_TARGET_DAYS days before it (see _item_not_before) and
 # publish on the target date itself (see _slot_on_or_after).
@@ -1392,31 +1398,7 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
         for attempt in range(1, max_attempts + 1):
             reel_path = os.path.join(
                 workdir, "reel.mp4" if attempt == 1 else "reel%d.mp4" % attempt)
-            if override_clip is not None and not test_seconds:
-                # custom footage: download, split into normalized chunks
-                if attempt > 1:
-                    break  # custom footage has no random mix to retry
-                if progress:
-                    progress({"stage": "custom_footage",
-                              "country": country_name})
-                src = os.path.join(workdir, "override_src")
-                drive.download_file(override_clip["id"], src,
-                                   size_hint=override_clip.get("size"))
-                chunk_paths = footage_mod.split_clip(
-                    src, os.path.join(workdir, "cut"))
-                if progress:
-                    progress({"stage": "build_reel",
-                              "clips": len(chunk_paths)})
-                reel = footage_mod.build_reel(chunk_paths, reel_path)
-                footage_provider = "custom (%s)" % (
-                    override_clip.get("name") or "file")
-                clips = [{
-                    "path": None,
-                    "id": override_clip.get("name") or "custom footage",
-                    "duration": probe_duration_seconds(src),
-                    "user": "custom footage (see render log)",
-                }]
-            elif recipe and recipe.get("clips"):
+            if recipe and recipe.get("clips") and not test_seconds:
                 # execute the AI-prepared recipe exactly: download each
                 # chosen clip, cut [start, start+duration], concat in order
                 if progress:
@@ -1453,6 +1435,30 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                 reel = footage_mod.build_reel(paths, reel_path)
                 footage_provider = "recipe (%d AI-chosen clips)" % len(paths)
                 segments, beat_sync = None, False
+            elif override_clip is not None and not test_seconds:
+                # custom footage: download, split into normalized chunks
+                if attempt > 1:
+                    break  # custom footage has no random mix to retry
+                if progress:
+                    progress({"stage": "custom_footage",
+                              "country": country_name})
+                src = os.path.join(workdir, "override_src")
+                drive.download_file(override_clip["id"], src,
+                                   size_hint=override_clip.get("size"))
+                chunk_paths = footage_mod.split_clip(
+                    src, os.path.join(workdir, "cut"))
+                if progress:
+                    progress({"stage": "build_reel",
+                              "clips": len(chunk_paths)})
+                reel = footage_mod.build_reel(chunk_paths, reel_path)
+                footage_provider = "custom (%s)" % (
+                    override_clip.get("name") or "file")
+                clips = [{
+                    "path": None,
+                    "id": override_clip.get("name") or "custom footage",
+                    "duration": probe_duration_seconds(src),
+                    "user": "custom footage (see render log)",
+                }]
             else:
                 queries = [
                     "%s landscape" % country_name,
