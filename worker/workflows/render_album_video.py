@@ -1552,3 +1552,238 @@ def _scan_impl(root_folder_id):
         if marker and not log_file and not mp4s:
             to_render.append({"folder_id": folder_id, "folder_name": folder_name})
         elif log_file and mp4s and uploader is not None:
+            info = drive.read_json(log_file["id"])
+            if not info.get("youtube_uploaded"):
+                dur = float(info.get("rendered_seconds") or 0)
+                if dur > MAX_YT_UPLOAD_SECONDS:
+                    pass  # parked: too long until the channel is verified
+                else:
+                    mp4 = mp4s[0]
+                    to_upload.append({
+                    "folder_id": folder_id,
+                    "folder_name": folder_name,
+                    "mp4_file_id": mp4["id"],
+                    "render_log_id": log_file["id"],
+                    "meta": info.get("youtube", {}),
+                    "album": info.get("album", folder_name),
+                })
+        for c in children:
+            if c.get("mimeType") == "application/vnd.google-apps.folder":
+                walk(c["id"], c["name"], depth + 1)
+
+    walk(root_folder_id, "root", 0)
+    return {"to_render": to_render, "to_upload": to_upload,
+            "youtube_credentials": uploader is not None}
+
+
+def _yt_retry_impl(job):
+    import os
+    import tempfile
+    from worker.integrations import drive_client
+    from worker.integrations import youtube_client
+    drive = drive_client.DriveClient()
+    uploader = youtube_client.YouTubeUploader()
+    workdir = tempfile.mkdtemp(prefix="yt-retry-")
+    mp4_path = os.path.join(workdir, "album.mp4")
+    drive.download_file(job["mp4_file_id"], mp4_path)
+    meta = job.get("meta") or {}
+    res = uploader.upload_video(
+        mp4_path, meta.get("title", job["album"]),
+        meta.get("description", ""), meta.get("tags", []),
+    )
+    info = drive.read_json(job["render_log_id"])
+    info["youtube_uploaded"] = True
+    info["youtube_video_id"] = res.get("id")
+    # custom thumbnail (Sigurd, 01.12.2026): album cover from the
+    # folder if present, else the gradient — best effort, logged
+    thumbnail = None
+    try:
+        try:
+            children = drive.list_children(job["folder_id"])
+        except Exception:  # noqa: BLE001 - folder may be gone; gradient
+            children = None
+        thumb, thumbnail = _write_thumbnail(
+            workdir, job.get("album", "Album"),
+            (info.get("theme") or "default"), children, drive)
+        uploader.set_thumbnail(res.get("id"), thumb)
+        info["youtube_thumbnail"] = thumbnail
+    except Exception as exc:  # noqa: BLE001 - upload already succeeded
+        info["youtube_thumbnail_error"] = (
+            youtube_client.describe_thumbnail_error(exc))
+    drive.update_json(job["render_log_id"], info)
+    return {"folder_id": job["folder_id"], "album": job["album"],
+            "youtube_video_id": res.get("id")}
+
+
+# ---------------------------------------------------------------- activities
+
+@activity(start_to_close_timeout=timedelta(minutes=10), retry_policy_max_attempts=2)
+async def selftest_activity() -> dict:
+    return await asyncio.to_thread(_selftest_impl)
+
+
+@activity(start_to_close_timeout=timedelta(minutes=30), retry_policy_max_attempts=2)
+async def scan_activity(root_folder_id: str) -> dict:
+    return await asyncio.to_thread(_scan_impl, root_folder_id)
+
+
+@activity(start_to_close_timeout=timedelta(hours=4), retry_policy_max_attempts=2)
+async def render_album_activity(album_folder_id: str, test_seconds: int = 0) -> dict:
+    def impl():
+        from worker.integrations import drive_client
+        from worker.integrations import youtube_client
+        drive = drive_client.DriveClient()
+        uploader = None
+        if not test_seconds and youtube_client.credentials_available():
+            uploader = youtube_client.YouTubeUploader()
+        return _render_one(album_folder_id, test_seconds, drive, uploader,
+                           progress=_hb)
+    return await asyncio.to_thread(impl)
+
+
+@activity(start_to_close_timeout=timedelta(hours=2), retry_policy_max_attempts=2)
+async def youtube_retry_activity(job: dict) -> dict:
+    return await asyncio.to_thread(_yt_retry_impl, job)
+
+
+@activity(start_to_close_timeout=timedelta(minutes=30), retry_policy_max_attempts=2)
+async def anthem_activity(root_folder_id: str, country: str = "", test_seconds: int = 0, publish_at: str = "", skip_keys: Optional[list] = None) -> dict:
+    return await asyncio.to_thread(_anthem_impl, root_folder_id, country,
+                                   test_seconds, progress=_hb,
+                                   publish_at=publish_at or None,
+                                   skip_keys=skip_keys or None)
+
+
+def _buffer_status_impl(root_folder_id):
+    """Count the live scheduled buffer and compute the next free slot."""
+    from worker.integrations import drive_client
+    drive = drive_client.DriveWriter()
+    anthems_id = _ensure_child_folder(drive, root_folder_id, ANTHEM_FOLDER_NAME)
+    sched, _fid = _read_schedule(drive, anthems_id)
+    n = _scheduled_future_count(sched)
+    return {
+        "scheduled_future": n,
+        "missing": max(0, SCHEDULE_TARGET_DAYS - n),
+        "next_slot": _next_publish_slot(sched),
+        "target_days": SCHEDULE_TARGET_DAYS,
+    }
+
+
+@activity(start_to_close_timeout=timedelta(minutes=10), retry_policy_max_attempts=2)
+async def buffer_status_activity(root_folder_id: str) -> dict:
+    return await asyncio.to_thread(_buffer_status_impl, root_folder_id)
+
+
+def _anthem_queue_pending_impl(root_folder_id):
+    """Count anthem/song queue items not yet rendered."""
+    from worker.integrations import drive_client
+    drive = drive_client.DriveWriter()
+    anthems_id = _ensure_child_folder(drive, root_folder_id, ANTHEM_FOLDER_NAME)
+    queue, _fid = _read_or_create(drive, anthems_id, ANTHEM_QUEUE_FILE, {})
+    done = set((queue.get("done") or {}).keys())
+    catalog = _load_anthem_catalog(drive, anthems_id)
+    anthems, songs = _queue_items(catalog)
+    order = _anthem_queue_order(anthems, songs)
+    # only items eligible today count (target-dated ones wait for
+    # their window, e.g. Bastille Day, and must not defer albums)
+    return sum(1 for item in order
+               if item["key"] not in done and _item_eligible(item))
+
+
+@activity(start_to_close_timeout=timedelta(minutes=10), retry_policy_max_attempts=2)
+async def anthem_queue_pending_activity(root_folder_id: str) -> int:
+    return await asyncio.to_thread(_anthem_queue_pending_impl, root_folder_id)
+
+
+# ----------------------------------------------------------------- workflow
+
+@workflow.define(name="render_album_video", execution_timeout=timedelta(hours=6))
+class RenderAlbumVideo:
+    @workflow.entrypoint
+    async def run(self, params: RenderParams) -> dict:
+        if params.mode == "selftest":
+            return await selftest_activity()
+
+        if params.mode == "render_album":
+            return await render_album_activity(
+                params.album_folder_id, params.test_seconds
+            )
+
+        if params.mode == "anthem":
+            return await anthem_activity(
+                params.root_folder_id, params.country, params.test_seconds
+            )
+
+        # scan
+        found = await scan_activity(params.root_folder_id)
+        results = {
+            "to_render": len(found["to_render"]),
+            "to_upload": len(found["to_upload"]),
+            "rendered": [],
+            "youtube": [],
+        }
+        # Sigurd, 02.12 PUSH MODE (unverified until ~January): national
+        # anthems at full speed AND finish the albums that are already
+        # written (folders with a RENDER.json marker). The pipeline never
+        # starts new albums itself — only marked folders render. After
+        # verification, revert to deferring albums while anthems are
+        # pending (see git history).
+        pending = await anthem_queue_pending_activity(params.root_folder_id)
+        results["pending_anthems"] = pending
+        for album in found["to_render"][: max(0, params.max_albums)]:
+            results["rendered"].append(
+                await render_album_activity(
+                    album["folder_id"], params.test_seconds
+                )
+            )
+        if params.test_seconds:
+            return results
+        for job in found["to_upload"]:
+            results["youtube"].append(await youtube_retry_activity(job))
+
+        # Scheduled buffer (Sigurd 01.12; 10 days from 02.12): keep the
+        # channel SCHEDULE_TARGET_DAYS videos ahead; refill from the
+        # anthem/song queue when short, idle when full. Explicit country
+        # = direct order, bypasses it.
+        if params.country:
+            results["anthem"] = await anthem_activity(
+                params.root_folder_id, params.country, params.test_seconds
+            )
+            return results
+
+        # 01.12 fix (Sigurd's order): a single failed item no longer
+        # kills the refill. Per-item failures (key present) advance to
+        # the next queue item; systemic failures (no key: credentials,
+        # footage, rate-limit) stop after 3 consecutive skips.
+        refill = []
+        skip_keys = []
+        failures = 0
+        successes = 0
+        while successes < MAX_SCHEDULED_RENDERS_PER_RUN and failures < 3:
+            status = await buffer_status_activity(params.root_folder_id)
+            results["buffer"] = {
+                "scheduled_future": status["scheduled_future"],
+                "missing": status["missing"],
+                "target_days": status["target_days"],
+            }
+            if status["missing"] <= 0 or not status["next_slot"]:
+                break
+            res = await anthem_activity(
+                params.root_folder_id, "", 0, status["next_slot"],
+                skip_keys=skip_keys or None,
+            )
+            refill.append(res)
+            if res.get("skipped"):
+                failures += 1
+                if res.get("key"):
+                    skip_keys.append(res["key"])
+                continue
+            failures = 0
+            successes += 1
+            # stop the refill when YouTube throttles us (daily quota or
+            # the unverified-account upload limit); the next scan retries
+            yerr = str(res.get("youtube_error") or "").lower()
+            if "quota" in yerr or "uploadlimit" in yerr:
+                break
+        results["scheduled_refill"] = refill
+        return results
