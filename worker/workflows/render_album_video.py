@@ -200,10 +200,13 @@ ANTHEM_CATALOG_MAX_AGE_SECONDS = 7 * 86400
 # first three GDP-ranked anthems. Done-keys carry a "song: " prefix.
 FAMOUS_SONGS = [
     {
+        # Sigurd, 02.12: the OLD 1908 Edison Amberol recording (Frank C.
+        # Stanley & Elise Stevenson) that the song's Wikipedia pages
+        # feature — not the modern USAFB band recording used before.
         "key": "Battle Hymn of the Republic",
         "country": "United States",
         "subtitle": "American patriotic song",
-        "audio_file": "File:Battle Hymn of the Republic (USAFB).ogg",
+        "audio_file": "File:Battle Hymn of the Republic, Frank C. Stanley, Elise Stevenson.ogg",
     },
     {
         "key": "Rule, Britannia!",
@@ -246,6 +249,51 @@ FAMOUS_SONGS = [
         "country": "Russia",
         "subtitle": "Russian folk song",
         "audio_file": "File:Kalinka.ogg",
+    },
+]
+
+# Bastille Day collection (Sigurd, 02.12.2026): a normal French anthem
+# video (stock footage — the colorized 1907 film idea is dropped) plus
+# French patriotic songs, queued with target_date so they render and
+# publish around 14 July 2027. Items with a target_date become eligible
+# only SCHEDULE_TARGET_DAYS days before it (see _item_not_before) and
+# publish on the target date itself (see _slot_on_or_after).
+BASTILLE_DAY = "2027-07-14"
+
+ANTHEM_TARGET_DATES = {
+    "France": BASTILLE_DAY,
+}
+
+# PD / freely licensed recordings verified on Wikimedia Commons
+# 02.12.2026 (license + duration checked via the Commons API).
+FRENCH_PATRIOTIC_SONGS = [
+    {
+        "key": "Le Chant du départ",
+        "country": "France",
+        "subtitle": "French revolutionary song (1794)",
+        "audio_file": "File:Le Chant du Départ Chant patriotique Georges THILL Musique de la Garde Républicaine.ogg",
+        "target_date": BASTILLE_DAY,
+    },
+    {
+        "key": "La Régiment de Sambre et Meuse",
+        "country": "France",
+        "subtitle": "French patriotic song, Enrico Caruso 1912",
+        "audio_file": "File:CarusoPlanquette-LaRegimentDeSambreEtMeuse.ogg",
+        "target_date": BASTILLE_DAY,
+    },
+    {
+        "key": "Le Chant des partisans",
+        "country": "France",
+        "subtitle": "French Resistance song (1943)",
+        "audio_file": "File:Le Chant Des Partisans.ogg",
+        "target_date": BASTILLE_DAY,
+    },
+    {
+        "key": "La Madelon",
+        "country": "France",
+        "subtitle": "French patriotic song (WWI)",
+        "audio_file": "File:Fundación Joaquín Díaz - ATO 00593 14.ogg",
+        "target_date": BASTILLE_DAY,
     },
 ]
 
@@ -361,12 +409,15 @@ def _read_schedule(drive, anthems_id):
 
 
 def _scheduled_future_count(sched, now=None):
-    """Entries with a publish_at still in the future (the live buffer)."""
+    """Entries publishing inside the live buffer window (now .. now +
+    SCHEDULE_TARGET_DAYS). Far-future target-dated entries (Bastille
+    Day) do not consume the daily buffer."""
     now = now or _oslo_now()
+    horizon = now + timedelta(days=SCHEDULE_TARGET_DAYS)
     n = 0
     for e in (sched.get("entries") or []):
         pub = _parse_iso(e.get("publish_at"))
-        if pub is not None and pub > now:
+        if pub is not None and now < pub <= horizon:
             n += 1
     return n
 
@@ -389,6 +440,31 @@ def _next_publish_slot(sched, now=None):
                             tzinfo=ZoneInfo("Europe/Oslo"))
             if slot > now:
                 return slot.isoformat()
+        day = day + timedelta(days=1)
+    return None
+
+
+def _slot_on_or_after(sched, date_str):
+    """First free Oslo 12:00 slot on/after date_str. Used for
+    target-dated queue items (e.g. the Bastille Day collection), which
+    publish on their target date instead of the next daily slot."""
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    try:
+        day = datetime.fromisoformat(date_str).date()
+    except (TypeError, ValueError):
+        return None
+    taken = set()
+    for e in (sched.get("entries") or []):
+        pub = _parse_iso(e.get("publish_at"))
+        if pub is not None:
+            taken.add(pub.date())
+    for _ in range(400):
+        if day not in taken:
+            slot = datetime(day.year, day.month, day.day,
+                            SCHEDULE_PUBLISH_HOUR, 0, 0,
+                            tzinfo=ZoneInfo("Europe/Oslo"))
+            return slot.isoformat()
         day = day + timedelta(days=1)
     return None
 
@@ -538,6 +614,50 @@ def _anthem_queue_order(anthems, songs):
     order = sorted(anthems, key=sort_key)
     order.extend(songs)
     return order
+
+
+def _queue_items(catalog):
+    """Build (anthems, songs) queue items from the anthem catalog.
+
+    Anthems pick up ANTHEM_TARGET_DATES (France -> Bastille Day);
+    songs are FAMOUS_SONGS + FRENCH_PATRIOTIC_SONGS, the latter with
+    target_date set.
+    """
+    anthems = [
+        {"kind": "anthem", "key": c["country"], "title": c["anthem"],
+         "country": c["country"], "audio_file": c["audio_file"],
+         "target_date": ANTHEM_TARGET_DATES.get(c["country"])}
+        for c in catalog
+    ]
+    songs = [
+        {"kind": "song", "key": "song: " + s["key"], "title": s["key"],
+         "country": s["country"], "subtitle": s["subtitle"],
+         "audio_file": s["audio_file"], "target_date": s.get("target_date")}
+        for s in list(FAMOUS_SONGS) + list(FRENCH_PATRIOTIC_SONGS)
+    ]
+    return anthems, songs
+
+
+def _item_not_before(item):
+    """ISO date from which a queue item may render: target_date minus
+    the schedule buffer, so target-dated items (Bastille Day) only
+    enter the queue when their publish window opens. None = always
+    eligible."""
+    td = item.get("target_date")
+    if not td:
+        return None
+    from datetime import date, timedelta
+    try:
+        d = date.fromisoformat(td) - timedelta(days=SCHEDULE_TARGET_DAYS)
+    except ValueError:
+        return None
+    return d.isoformat()
+
+
+def _item_eligible(item, today=None):
+    today = today or _oslo_today()
+    nb = _item_not_before(item)
+    return not nb or nb <= today
 
 
 def _build_metadata(album_name, theme, marker, chap_data, total_seconds):
@@ -827,17 +947,7 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
     done = queue.get("done", {})
 
     catalog = _load_anthem_catalog(drive, anthems_id)
-    anthems = [
-        {"kind": "anthem", "key": c["country"], "title": c["anthem"],
-         "country": c["country"], "audio_file": c["audio_file"]}
-        for c in catalog
-    ]
-    songs = [
-        {"kind": "song", "key": "song: " + s["key"], "title": s["key"],
-         "country": s["country"], "subtitle": s["subtitle"],
-         "audio_file": s["audio_file"]}
-        for s in FAMOUS_SONGS
-    ]
+    anthems, songs = _queue_items(catalog)
     target = None
     if country:
         q = country.strip().lower()
@@ -848,12 +958,15 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
             return {"skipped": True,
                     "reason": "country not in anthem catalog: %s" % country}
     else:
-        # GDP order (largest economy first), famous songs interleaved
-        # one per three anthems; see _anthem_queue_order
+        # GDP order (largest economy first), songs after all anthems;
+        # see _anthem_queue_order. Target-dated items (Bastille Day)
+        # are skipped until their window opens; see _item_not_before.
         order = _anthem_queue_order(anthems, songs)
         skip = set(skip_keys or [])
         for item in order:
             if item["key"] in done or item["key"] in skip:
+                continue
+            if not _item_eligible(item):
                 continue
             target = item
             break
@@ -861,6 +974,14 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
             return {"skipped": True, "reason": "all queue items rendered"}
 
     country_name = target["country"]
+
+    # Target-dated items (Bastille Day collection) publish on their
+    # target date, not on the next daily slot.
+    if target.get("target_date") and publish_at:
+        sched_now, _sfid = _read_schedule(drive, anthems_id)
+        slot = _slot_on_or_after(sched_now, target["target_date"])
+        if slot:
+            publish_at = slot
 
     # ---- per-country custom footage (Sigurd, 01.12): a file named
     # "<country> - footage.<ext>" in the Anthems folder overrides the
@@ -927,6 +1048,16 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
     if audio_seconds < 20:
         return {"skipped": True,
                 "reason": "anthem audio too short (%.0fs)" % audio_seconds,
+                "country": country_name,
+                "key": target["key"]}
+
+    # Sigurd, 02.12 QC: "listen" to the downloaded clip — reject silent
+    # or near-silent audio (bad tune source) before spending a render.
+    from worker.rendering.video import audio_qc
+    qc = audio_qc(audio_dest)
+    if not qc["ok"]:
+        return {"skipped": True,
+                "reason": "audio QC failed: %s" % qc["reason"],
                 "country": country_name,
                 "key": target["key"]}
 
@@ -1009,10 +1140,13 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
         "audio_artist": audio_info.get("artist"),
         "audio_license": audio_info.get("license"),
         "audio_seconds": audio_seconds,
+        "audio_qc": qc,
+        "target_date": target.get("target_date"),
         "visual": "footage",
         "footage_provider": footage_provider,
         "footage_clips": [
-            {"id": c["id"], "user": c["user"], "duration": c["duration"]}
+            {"id": c["id"], "user": c["user"], "duration": c["duration"],
+             "qc": c.get("qc")}
             for c in clips
         ],
         "rendered_seconds": probe_duration_seconds(out_path),
@@ -1307,19 +1441,12 @@ def _anthem_queue_pending_impl(root_folder_id):
     queue, _fid = _read_or_create(drive, anthems_id, ANTHEM_QUEUE_FILE, {})
     done = set((queue.get("done") or {}).keys())
     catalog = _load_anthem_catalog(drive, anthems_id)
-    anthems = [
-        {"kind": "anthem", "key": c["country"], "title": c["anthem"],
-         "country": c["country"], "audio_file": c["audio_file"]}
-        for c in catalog
-    ]
-    songs = [
-        {"kind": "song", "key": "song: " + s["key"], "title": s["key"],
-         "country": s["country"], "subtitle": s["subtitle"],
-         "audio_file": s["audio_file"]}
-        for s in FAMOUS_SONGS
-    ]
+    anthems, songs = _queue_items(catalog)
     order = _anthem_queue_order(anthems, songs)
-    return sum(1 for item in order if item["key"] not in done)
+    # only items eligible today count (target-dated ones wait for
+    # their window, e.g. Bastille Day, and must not defer albums)
+    return sum(1 for item in order
+               if item["key"] not in done and _item_eligible(item))
 
 
 @activity(start_to_close_timeout=timedelta(minutes=10), retry_policy_max_attempts=2)

@@ -67,6 +67,68 @@ def probe_duration_seconds(path) -> float:
     return float(proc.stdout.strip())
 
 
+def audio_qc(path, max_silent_fraction=0.5, min_mean_db=-45.0,
+             min_max_db=-30.0) -> dict:
+    """Lightweight "listen" check for a downloaded audio clip (Sigurd,
+    02.12.2026): the file must actually contain audible music. Rejects
+    silent / near-silent sources (bad or wrong tune files) before a
+    render is spent on them.
+
+    Returns {ok, reason, mean_volume_db, max_volume_db,
+    silent_fraction, duration_seconds}. Never raises on ffmpeg output
+    oddities — missing values are treated as silence (fail).
+    """
+    import re
+
+    duration = probe_duration_seconds(path)
+    proc = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-i", path, "-af", "volumedetect",
+         "-f", "null", "-"],
+        capture_output=True, text=True,
+    )
+    err = proc.stderr or ""
+    mean_m = re.search(r"mean_volume:\s*(-?[\d.]+)\s*dB", err)
+    max_m = re.search(r"max_volume:\s*(-?[\d.]+)\s*dB", err)
+    mean_db = float(mean_m.group(1)) if mean_m else -91.0
+    max_db = float(max_m.group(1)) if max_m else -91.0
+
+    # silence scan over the whole file (segments >= 8 s below -35 dB)
+    proc2 = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-i", path,
+         "-af", "silencedetect=n=-35dB:d=8", "-f", "null", "-"],
+        capture_output=True, text=True,
+    )
+    err2 = proc2.stderr or ""
+    silent = 0.0
+    start = None
+    for m in re.finditer(r"silence_(start|end):\s*([\d.]+)", err2):
+        if m.group(1) == "start":
+            start = float(m.group(2))
+        else:
+            if start is not None:
+                silent += max(0.0, float(m.group(2)) - start)
+                start = None
+    if start is not None:
+        silent += max(0.0, duration - start)
+    frac = (silent / duration) if duration > 0 else 1.0
+
+    reasons = []
+    if max_db <= min_max_db:
+        reasons.append("max_volume %.1f dB (inaudible)" % max_db)
+    if mean_db <= min_mean_db:
+        reasons.append("mean_volume %.1f dB (near-silent)" % mean_db)
+    if frac > max_silent_fraction:
+        reasons.append("silent %.0f%% of the clip" % (100.0 * frac))
+    return {
+        "ok": not reasons,
+        "reason": "; ".join(reasons),
+        "mean_volume_db": mean_db,
+        "max_volume_db": max_db,
+        "silent_fraction": round(frac, 3),
+        "duration_seconds": duration,
+    }
+
+
 def make_test_wav(path, seconds=30.0) -> str:
     """A sine test tone, only for the selftest mode."""
     proc = subprocess.run(

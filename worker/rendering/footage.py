@@ -202,6 +202,75 @@ def render_footage_video(reel_path, audio_paths, out_path, duration,
     return out_path
 
 
+def qc_clip(path, min_seconds=2.0, min_width=960, max_black_fraction=0.6):
+    """Lightweight footage check (Sigurd, 02.12.2026): probe resolution
+    and duration, and sample 10 s in the middle of the clip for
+    black/broken frames. Returns
+    {ok, reason, width, height, duration, black_fraction}.
+    """
+    import json
+    import re
+    import subprocess as sp
+
+    proc = sp.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height:format=duration",
+         "-of", "json", path],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        return {"ok": False,
+                "reason": "ffprobe failed: %s" % (proc.stderr or "")[-200:]}
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except ValueError:
+        return {"ok": False, "reason": "ffprobe: unparsable output"}
+    stream = (data.get("streams") or [{}])[0]
+    width = int(stream.get("width") or 0)
+    height = int(stream.get("height") or 0)
+    duration = float((data.get("format") or {}).get("duration") or 0.0)
+
+    reasons = []
+    if duration < min_seconds:
+        reasons.append("clip too short (%.1fs)" % duration)
+    if width < min_width:
+        reasons.append("resolution too low (%dx%d)" % (width, height))
+
+    black_fraction = 0.0
+    if duration > 0:
+        mid = max(0.0, duration / 2.0 - 5.0)
+        proc2 = sp.run(
+            ["ffmpeg", "-hide_banner", "-ss", "%.2f" % mid, "-t", "10",
+             "-i", path, "-vf", "blackdetect=d=0.05:pix_th=0.05",
+             "-an", "-f", "null", "-"],
+            capture_output=True, text=True,
+        )
+        black = 0.0
+        bstart = None
+        for m in re.finditer(r"black_(start|end):\s*([\d.]+)",
+                             proc2.stderr or ""):
+            if m.group(1) == "start":
+                bstart = float(m.group(2))
+            elif bstart is not None:
+                black += max(0.0, float(m.group(2)) - bstart)
+                bstart = None
+        if bstart is not None:
+            black += 10.0
+        black_fraction = min(1.0, black / 10.0)
+        if black_fraction > max_black_fraction:
+            reasons.append("middle sample %.0f%% black"
+                           % (100.0 * black_fraction))
+
+    return {
+        "ok": not reasons,
+        "reason": "; ".join(reasons),
+        "width": width,
+        "height": height,
+        "duration": duration,
+        "black_fraction": round(black_fraction, 3),
+    }
+
+
 def _tags_match(tags, tokens):
     """True if any token appears in the clip tags as a whole word.
 
@@ -255,12 +324,23 @@ def collect_clips(pexels, queries, workdir, target_seconds, require_tags=None):
                 pexels.download(v["url"], dest)
             except Exception:
                 continue
+            # Sigurd, 02.12 QC: check the footage a little — resolution,
+            # length and a mid-clip black-frame sample. A clip that
+            # fails QC is dropped, never published.
+            qc = qc_clip(dest)
+            if not qc["ok"]:
+                try:
+                    os.remove(dest)
+                except OSError:
+                    pass
+                continue
             clips.append({
                 "path": dest,
                 "id": v["id"],
                 "duration": v["duration"],
                 "user": v["user"],
                 "tags": v.get("tags") or "",
+                "qc": qc,
             })
             total += v["duration"]
     if total < MIN_REEL_SECONDS:
