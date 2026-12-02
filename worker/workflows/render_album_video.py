@@ -1576,7 +1576,6 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
     # is uploaded or marked done. Failure = skipped, stays undone.
     from worker.rendering.video import verify_render
     _ver = verify_render(out_path, expected_duration=(None if test_seconds else audio_seconds))
-    log["self_check"] = _ver
     if not _ver["ok"]:
         return {"skipped": True,
                 "reason": "self-check failed: %s" % "; ".join(_ver["reasons"]),
@@ -1588,6 +1587,7 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
     log = {
         "type": target["kind"],
         "key": target["key"],
+        "self_check": _ver,
         "recipe": bool(recipe),
         "title": target["title"],
         "country": country_name,
