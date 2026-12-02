@@ -8,16 +8,19 @@ makes sense for the song. An explicit "fail" verdict blocks the
 YouTube upload; the queue item stays undone and the next run retries
 with different footage (see qc_failures in ANTHEM_QUEUE.json).
 
-Requires MISTRAL_API_KEY (Mistral La Plateforme) as a deployment
-secret. Models, env-overridable:
-  AI_QC_VISION_MODEL (default mistral-large-latest)  - frame review
-  AI_QC_AUDIO_MODEL  (default voxtral-mini-latest)   - transcription
-  AI_QC_TEXT_MODEL   (default mistral-small-latest)  - transcript judge
-Set AI_QC_STRICT=1 to also block on API errors (default: errors are
-logged but non-blocking, only a model "fail" verdict blocks).
+Sigurd, 02.12.2026 (later order, BINDING): the worker makes NO paid
+La Plateforme API calls — no MISTRAL_API_KEY secret, no Drive-key
+fallback. The semantic QC (watching frames / listening to audio) is
+done by the Vibe automation ITSELF at recipe-prep time, with its native
+vision (free, not his Mistral account): one frame per candidate clip is
+checked for relevance before the clip enters ANTHEM_RECIPES.json, and the
+audio is verified against Commons metadata + known lyrics. The worker
+executes the recipe mechanically; only the deterministic ffmpeg checks
+run here.
 
-Without the key, qc_render returns ok=True/skipped so the pipeline
-never stalls on a missing secret.
+The API path below is dead code kept for reference; it only runs if
+AI_QC_USE_API=1 is explicitly set. Set AI_QC_STRICT=1 to also block on
+API errors (default: errors are logged but non-blocking).
 """
 import base64
 import json
@@ -110,10 +113,10 @@ def credentials_available():
 
 
 def _key():
-    k = os.environ.get("MISTRAL_API_KEY", "").strip()
-    if k:
-        return k
-    return _key_from_drive()
+    # Sigurd 02.12 (binding): no Drive-key fallback — the worker must
+    # never call api.mistral.ai on Sigurd's account. Env-only, and the
+    # deployment binds no such secret, so this is empty in practice.
+    return os.environ.get("MISTRAL_API_KEY", "").strip()
 
 
 def _model(env_name, default):
@@ -381,6 +384,9 @@ def qc_render(reel_path, audio_path, context, workdir, max_frames=10):
     """Full AI QC gate for one render: watch the reel, listen to the
     audio. Returns {"ok": bool, "blocking": bool, "vision": {...},
     "audio": {...}}. ok=False means: do not publish this attempt."""
+    if os.environ.get("AI_QC_USE_API", "").strip().lower() not in ("1", "true", "yes"):
+        return {"ok": True, "skipped": True, "blocking": False,
+                "reason": "semantic API QC disabled (Sigurd 02.12: no paid Mistral API calls); footage/audio pre-verified in the recipe by the automation"}
     if not credentials_available():
         return {"ok": True, "skipped": True, "blocking": False,
                 "reason": "MISTRAL_API_KEY not bound to deployment"}
