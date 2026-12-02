@@ -9,8 +9,10 @@ import subprocess
 FPS = 24
 WIDTH = 1280
 HEIGHT = 720
-# Sigurd, 02.12.2026: HARD CUTS ONLY - no fade in/out between clips.
-FADE_SECONDS = 0.0
+# Sigurd, 02.12.2026 (chat): NO FADE STAGE AT ALL - the old zero
+# fade constant is removed; no fade filter is ever applied, not even
+# a zero-length one. Clips are cut and concatenated raw; the only
+# motion between clips is the hard cut itself.
 MAX_CLIP_SECONDS = 45.0
 MIN_REEL_SECONDS = 60.0
 
@@ -29,6 +31,35 @@ def _run(cmd):
         raise RuntimeError(
             "ffmpeg failed (rc=%d): %s" % (proc.returncode, (proc.stderr or "")[-2000:])
         )
+
+
+def black_runs(path, min_run=0.05, pix_th=0.05):
+    """Full-clip blackdetect scan (Sigurd, 02.12.2026 chat order).
+
+    Source clips can carry black heads/tails that a mid-clip sample
+    misses; those dark frames then land on the hard cuts in the reel
+    ("a full second of dark"). Returns ([(start, end), ...], duration).
+    """
+    import re
+    from worker.rendering.video import probe_duration_seconds
+    duration = probe_duration_seconds(path)
+    proc = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-i", path,
+         "-vf", "blackdetect=d=%.2f:pix_th=%.2f" % (min_run, pix_th),
+         "-an", "-f", "null", "-"],
+        capture_output=True, text=True,
+    )
+    runs = []
+    start = None
+    for m in re.finditer(r"black_(start|end):\s*([\d.]+)", proc.stderr or ""):
+        if m.group(1) == "start":
+            start = float(m.group(2))
+        elif start is not None:
+            runs.append((start, float(m.group(2))))
+            start = None
+    if start is not None:
+        runs.append((start, duration))
+    return runs, duration
 
 
 def _run_with_progress(cmd, total_seconds, progress, min_interval=15.0):
@@ -101,10 +132,29 @@ def normalize_clip(src, dest, max_seconds=MAX_CLIP_SECONDS, start=0.0):
     from worker.rendering.video import probe_duration_seconds
 
     duration = probe_duration_seconds(src)
-    use = min(duration - start, max_seconds)
-    if use <= 0:
-        raise ValueError("normalize_clip: empty range (start=%s, dur=%s)"
-                         % (start, duration))
+    # Sigurd, 02.12.2026: trim black head/tail of the SOURCE so no dark
+    # frames from the stock clip ever reach the reel. The requested
+    # start offset applies first, then black runs covering the range
+    # edges push the cut window inward.
+    try:
+        runs, _ = black_runs(src)
+    except Exception:
+        runs = []
+    head_black = 0.0
+    tail_black = 0.0
+    for bs, be in runs:
+        if bs <= start + 0.01:
+            head_black = max(head_black, be - start)
+        if be >= duration - 0.01:
+            tail_black = max(tail_black, duration - bs)
+    eff_start = start + head_black
+    eff_end = duration - tail_black
+    use = min(eff_end - eff_start, max_seconds)
+    if use <= 0.5:
+        raise ValueError("normalize_clip: empty/black range "
+                         "(start=%s, head_black=%.2f, tail_black=%.2f, dur=%s)"
+                         % (start, head_black, tail_black, duration))
+    start = eff_start
     vf = (
         "scale=%d:%d:force_original_aspect_ratio=increase,"
         "crop=%d:%d,setsar=1"
@@ -326,11 +376,12 @@ def render_footage_video(reel_path, audio_paths, out_path, duration,
     return out_path
 
 
-def qc_clip(path, min_seconds=2.0, min_width=960, max_black_fraction=0.6):
-    """Lightweight footage check (Sigurd, 02.12.2026): probe resolution
-    and duration, and sample 10 s in the middle of the clip for
-    black/broken frames. Returns
-    {ok, reason, width, height, duration, black_fraction}.
+def qc_clip(path, min_seconds=2.0, min_width=960, max_black_fraction=0.05):
+    """Lightweight footage check (Sigurd, 02.12.2026, tightened in
+    chat same day): probe resolution and duration, and scan the WHOLE
+    clip for black/broken frames (any single black run > 1 s or more
+    than 5% total black rejects). Returns
+    {ok, reason, width, height, duration, black_fraction, longest_black}.
     """
     import json
     import re
@@ -361,29 +412,26 @@ def qc_clip(path, min_seconds=2.0, min_width=960, max_black_fraction=0.6):
         reasons.append("resolution too low (%dx%d)" % (width, height))
 
     black_fraction = 0.0
+    longest_black = 0.0
     if duration > 0:
-        mid = max(0.0, duration / 2.0 - 5.0)
-        proc2 = sp.run(
-            ["ffmpeg", "-hide_banner", "-ss", "%.2f" % mid, "-t", "10",
-             "-i", path, "-vf", "blackdetect=d=0.05:pix_th=0.05",
-             "-an", "-f", "null", "-"],
-            capture_output=True, text=True,
-        )
+        # Sigurd, 02.12.2026 (chat): scan the WHOLE clip for black
+        # frames, not just a middle sample - dark heads/tails and
+        # interior black runs all reject the clip.
+        try:
+            runs, _ = black_runs(path)
+        except Exception:
+            runs = []
         black = 0.0
-        bstart = None
-        for m in re.finditer(r"black_(start|end):\s*([\d.]+)",
-                             proc2.stderr or ""):
-            if m.group(1) == "start":
-                bstart = float(m.group(2))
-            elif bstart is not None:
-                black += max(0.0, float(m.group(2)) - bstart)
-                bstart = None
-        if bstart is not None:
-            black += 10.0
-        black_fraction = min(1.0, black / 10.0)
+        for bs, be in runs:
+            black += max(0.0, be - bs)
+            longest_black = max(longest_black, be - bs)
+        black_fraction = min(1.0, black / duration)
         if black_fraction > max_black_fraction:
-            reasons.append("middle sample %.0f%% black"
+            reasons.append("clip %.0f%% black"
                            % (100.0 * black_fraction))
+        if longest_black > 1.0:
+            reasons.append("single black run %.1fs"
+                           % longest_black)
 
     return {
         "ok": not reasons,
@@ -392,6 +440,7 @@ def qc_clip(path, min_seconds=2.0, min_width=960, max_black_fraction=0.6):
         "height": height,
         "duration": duration,
         "black_fraction": round(black_fraction, 3),
+        "longest_black": round(longest_black, 2),
     }
 
 
