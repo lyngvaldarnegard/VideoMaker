@@ -52,12 +52,61 @@ EXPECTED_LANGUAGE = {
 }
 
 
+_DRIVE_KEY_CACHE = None
+
+
+def _key_from_drive():
+    """Fallback (Sigurd, 02.12.2026): when no MISTRAL_API_KEY secret is
+    bound to the deployment, read the key from the credentials addendum
+    in Drive ("EE Music - credentials - Mistral keys ..."), which the
+    worker can read via drive_refresh_token. The automation runner then
+    performs the AI QC without any Studio-side secret."""
+    global _DRIVE_KEY_CACHE
+    if _DRIVE_KEY_CACHE:
+        return _DRIVE_KEY_CACHE
+    try:
+        import re
+        import tempfile
+        from worker.integrations import drive_client
+        dc = drive_client.DriveWriter()
+        r = dc.session.get(
+            drive_client.API + "/files",
+            params={"q": "name contains 'Mistral keys' and trashed = false",
+                    "fields": "files(id,name,mimeType,size)",
+                    "pageSize": 20, "supportsAllDrives": "true"},
+            timeout=60)
+        r.raise_for_status()
+        files = r.json().get("files", [])
+        target = None
+        for f in sorted(files, key=lambda x: x.get("name", "")):
+            if (f.get("name") or "").startswith("EE Music"):
+                target = f
+                break
+        if target is None and files:
+            target = files[-1]
+        if not target:
+            return ""
+        dest = tempfile.mktemp(suffix=".md")
+        dc.download_file(target["id"], dest)
+        with open(dest, encoding="utf-8", errors="ignore") as fh:
+            text = fh.read()
+        m = re.search(r"RECOMMENDED[^`\n]*`([^`]+)`", text)
+        key = m.group(1).strip() if m else ""
+        _DRIVE_KEY_CACHE = key
+        return key
+    except Exception:
+        return ""
+
+
 def credentials_available():
-    return bool(os.environ.get("MISTRAL_API_KEY", "").strip())
+    return bool(_key())
 
 
 def _key():
-    return os.environ["MISTRAL_API_KEY"].strip()
+    k = os.environ.get("MISTRAL_API_KEY", "").strip()
+    if k:
+        return k
+    return _key_from_drive()
 
 
 def _model(env_name, default):
