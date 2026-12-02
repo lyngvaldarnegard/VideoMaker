@@ -155,6 +155,56 @@ class YouTubeUploader:
             self._playlist_session = _creds([PLAYLIST_SCOPE])
         return self._playlist_session
 
+    # ------------------------------------------------- scheduled listing
+    def list_scheduled_videos(self):
+        """List this channel's uploads with privacy + publishAt.
+
+        Sigurd, 02.12.2026: YouTube itself is the source of truth for
+        which 12:00 Oslo slots are taken, not SCHEDULE.json. Uses the
+        force-ssl playlist session: channels.list(mine) -> uploads
+        playlist -> playlistItems -> videos.list(part=status,snippet).
+        Returns [{video_id, title, privacy_status, publish_at}].
+        """
+        base = "https://www.googleapis.com/youtube/v3"
+        ch = self._pl_call("GET", base + "/channels",
+                           params={"part": "contentDetails", "mine": "true"})
+        uploads = None
+        for item in ch.get("items", []):
+            uploads = ((item.get("contentDetails") or {})
+                       .get("relatedPlaylists", {}).get("uploads"))
+        if not uploads:
+            return []
+        ids = []
+        page = None
+        while True:
+            params = {"part": "contentDetails", "playlistId": uploads,
+                      "maxResults": 50}
+            if page:
+                params["pageToken"] = page
+            pl = self._pl_call("GET", base + "/playlistItems", params=params)
+            for it in pl.get("items", []):
+                vid = (it.get("contentDetails") or {}).get("videoId")
+                if vid:
+                    ids.append(vid)
+            page = pl.get("nextPageToken")
+            if not page:
+                break
+        out = []
+        for i in range(0, len(ids), 50):
+            chunk = ",".join(ids[i:i + 50])
+            vids = self._pl_call("GET", base + "/videos",
+                                 params={"part": "status,snippet", "id": chunk,
+                                         "maxResults": 50})
+            for v in vids.get("items", []):
+                st = v.get("status") or {}
+                out.append({
+                    "video_id": v.get("id"),
+                    "title": (v.get("snippet") or {}).get("title"),
+                    "privacy_status": st.get("privacyStatus"),
+                    "publish_at": st.get("publishAt"),
+                })
+        return out
+
     def _pl_call(self, method, url, **kwargs):
         from google.auth.exceptions import RefreshError
 
