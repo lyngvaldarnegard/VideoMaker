@@ -9,8 +9,9 @@ import subprocess
 FPS = 24
 WIDTH = 1280
 HEIGHT = 720
+# Sigurd, 02.12.2026: HARD CUTS ONLY - no fade in/out between clips.
+FADE_SECONDS = 0.0
 MAX_CLIP_SECONDS = 45.0
-FADE_SECONDS = 0.5
 MIN_REEL_SECONDS = 60.0
 
 # Sigurd, 02.12.2026: clips should change about every 10 s, preferably
@@ -93,7 +94,7 @@ def _run_with_progress(cmd, total_seconds, progress, min_interval=15.0):
 
 
 def normalize_clip(src, dest, max_seconds=MAX_CLIP_SECONDS, start=0.0):
-    """Re-encode a clip to 1280x720@24fps, capped, faded, no audio.
+    """Re-encode a clip to 1280x720@24fps, capped, hard cut (no fade), no audio.
 
     start > 0 seeks into the source first (input seek, fast).
     """
@@ -104,12 +105,10 @@ def normalize_clip(src, dest, max_seconds=MAX_CLIP_SECONDS, start=0.0):
     if use <= 0:
         raise ValueError("normalize_clip: empty range (start=%s, dur=%s)"
                          % (start, duration))
-    fade_out_start = max(0.0, use - FADE_SECONDS)
     vf = (
         "scale=%d:%d:force_original_aspect_ratio=increase,"
-        "crop=%d:%d,setsar=1,"
-        "fade=t=in:st=0:d=%.2f,fade=t=out:st=%.2f:d=%.2f"
-        % (WIDTH, HEIGHT, WIDTH, HEIGHT, FADE_SECONDS, fade_out_start, FADE_SECONDS)
+        "crop=%d:%d,setsar=1"
+        % (WIDTH, HEIGHT, WIDTH, HEIGHT)
     )
     cmd = ["ffmpeg", "-y"]
     if start > 0:
