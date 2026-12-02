@@ -110,7 +110,13 @@ THEME_FOOTAGE_QUERIES = {
 # must carry one of the country's tokens in its tags, else it is
 # skipped. Default: the country name itself.
 COUNTRY_FOOTAGE_TOKENS = {
-    "united states": ["united states", "usa", "america", "american"],
+    "united states": ["united states", "usa", "america", "american",
+                      "stars and stripes", "washington", "new york",
+                      "capitol", "white house", "manhattan",
+                      "golden gate", "mount rushmore", "las vegas",
+                      "hawaii", "texas", "california", "chicago",
+                      "yosemite", "yellowstone", "statue of liberty",
+                      "liberty", "grand canyon", "san francisco"],
     "united kingdom": ["united kingdom", "uk", "england", "scotland",
                        "wales", "britain", "british", "london"],
     "china": ["china", "chinese", "beijing", "shanghai"],
@@ -170,6 +176,11 @@ COUNTRY_EXTRA_QUERIES = {
         "united states flag", "american flag waving", "new york city",
         "statue of liberty", "washington dc", "grand canyon",
         "san francisco", "american countryside",
+        "stars and stripes", "white house", "us capitol",
+        "manhattan skyline", "golden gate bridge", "mount rushmore",
+        "las vegas strip", "hawaii beach", "chicago skyline",
+        "yosemite national park", "yellowstone", "texas desert",
+        "california coast", "washington monument", "brooklyn bridge",
     ],
 }
 
@@ -877,6 +888,44 @@ def _item_eligible(item, today=None):
     return not nb or nb <= today
 
 
+def _qc_max_failures():
+    """AI QC renders after which a queue item is blocked (Sigurd,
+    02.12.2026). Env AI_QC_MAX_FAILURES, default 3."""
+    import os
+    try:
+        return max(1, int(os.environ.get("AI_QC_MAX_FAILURES", "3")))
+    except ValueError:
+        return 3
+
+
+def _qc_failure_count(queue, key):
+    try:
+        entry = (queue.get("qc_failures") or {}).get(key) or {}
+        return int(entry.get("count") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _qc_blocked(queue, key):
+    return _qc_failure_count(queue, key) >= _qc_max_failures()
+
+
+def _qc_issues_summary(attempts):
+    """One-line human-readable summary of AI QC attempts (for logs)."""
+    parts = []
+    for a in attempts:
+        v = a.get("vision") or {}
+        au = a.get("audio") or {}
+        bits = list(v.get("issues") or []) + list(au.get("issues") or [])
+        if not bits:
+            bits = [v.get("summary") or au.get("summary") or ""]
+        parts.append("vision=%s audio=%s: %s" % (
+            v.get("verdict") or v.get("error") or "?",
+            au.get("verdict") or au.get("error") or "?",
+            "; ".join(b for b in bits if b)[:200]))
+    return " | ".join(parts)[:600]
+
+
 def _build_metadata(album_name, theme, marker, chap_data, total_seconds):
     from worker.rendering import chapters as chap
     hours = total_seconds / 3600.0
@@ -1183,6 +1232,8 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
         for item in order:
             if item["key"] in done or item["key"] in skip:
                 continue
+            if _qc_blocked(queue, item["key"]):
+                continue  # AI QC rejected this item repeatedly; blocked
             if not _item_eligible(item):
                 continue
             target = item
@@ -1285,68 +1336,145 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                 "country": country_name,
                 "key": target["key"]}
 
+    # Sigurd, 02.12.2026 — AI QUALITY CONTROL (binding): a multimodal
+    # model WATCHES the reel frames and LISTENS to the audio before
+    # anything may publish. On a "fail" verdict the attempt is discarded
+    # and retried with a different clip mix (up to AI_QC_MAX_ATTEMPTS
+    # attempts); after AI_QC_MAX_FAILURES failed renders the item is
+    # blocked in ANTHEM_QUEUE.json ("qc_failures"). Without
+    # MISTRAL_API_KEY the gate is skipped (logged) and only the
+    # deterministic ffmpeg QC above applies.
+    import math
+    from worker.rendering import ai_qc as ai_qc_mod
+    ai_qc_ctx = {
+        "title": target["title"],
+        "country": country_name,
+        "kind": target.get("kind") or "anthem",
+        "subtitle": target.get("subtitle") or "",
+        "audio_file": target.get("audio_file") or "",
+    }
     try:
-        if override_clip is not None and not test_seconds:
-            # custom footage: download, split into normalized chunks, reel
-            if progress:
-                progress({"stage": "custom_footage",
-                          "country": country_name})
-            src = os.path.join(workdir, "override_src")
-            drive.download_file(override_clip["id"], src,
-                               size_hint=override_clip.get("size"))
-            chunk_paths = footage_mod.split_clip(
-                src, os.path.join(workdir, "cut"))
-            if progress:
-                progress({"stage": "build_reel", "clips": len(chunk_paths)})
-            reel = footage_mod.build_reel(
-                chunk_paths, os.path.join(workdir, "reel.mp4"))
-            out_path = os.path.join(workdir, "anthem.mp4")
-            footage_mod.render_footage_video(
-                reel, [audio_dest], out_path,
-                duration=audio_seconds,
-                progress=(lambda info: progress(
-                    dict(info, stage="render"))
-                ) if progress else None,
-            )
-            footage_provider = "custom (%s)" % (override_clip.get("name") or "file")
-            clips = [{
-                "path": None,
-                "id": override_clip.get("name") or "custom footage",
-                "duration": probe_duration_seconds(src),
-                "user": "custom footage (see render log)",
-            }]
-        else:
-            queries = [
-                "%s landscape" % country_name,
-                "%s nature" % country_name,
-                "%s aerial" % country_name,
-                "%s city" % country_name,
-                "%s 4k" % country_name,
-                "%s flag" % country_name,
-            ] + COUNTRY_EXTRA_QUERIES.get(
-                country_name.strip().lower(), [])
-            if progress:
-                progress({"stage": "collect_footage",
-                          "country": country_name})
-            # Sigurd, 02.12: clip tags must confirm the target country —
-            # fuzzy search alone put wrong-country clips in anthems.
-            clips = footage_mod.collect_clips(
-                provider, queries, os.path.join(workdir, "raw"),
-                max(float(audio_seconds), 60.0),
-                require_tags=_country_footage_tokens(country_name))
-            if progress:
-                progress({"stage": "build_reel", "clips": len(clips)})
-            reel = footage_mod.build_reel(
-                [c["path"] for c in clips], os.path.join(workdir, "reel.mp4"))
-            out_path = os.path.join(workdir, "anthem.mp4")
-            footage_mod.render_footage_video(
-                reel, [audio_dest], out_path,
-                duration=audio_seconds,
-                test_seconds=test_seconds or None,
-                progress=(lambda info: progress(
-                    dict(info, stage="render"))
-                ) if progress else None,
-            )
+        max_attempts = 1 if test_seconds else max(
+            1, int(os.environ.get("AI_QC_MAX_ATTEMPTS", "2")))
+    except ValueError:
+        max_attempts = 2
+    qc_attempts = []
+    reel = None
+    clips = []
+    segments = None
+    beat_sync = False
+    footage_provider = None
+    out_path = os.path.join(workdir, "anthem.mp4")
+    try:
+        for attempt in range(1, max_attempts + 1):
+            reel_path = os.path.join(
+                workdir, "reel.mp4" if attempt == 1 else "reel%d.mp4" % attempt)
+            if override_clip is not None and not test_seconds:
+                # custom footage: download, split into normalized chunks
+                if attempt > 1:
+                    break  # custom footage has no random mix to retry
+                if progress:
+                    progress({"stage": "custom_footage",
+                              "country": country_name})
+                src = os.path.join(workdir, "override_src")
+                drive.download_file(override_clip["id"], src,
+                                   size_hint=override_clip.get("size"))
+                chunk_paths = footage_mod.split_clip(
+                    src, os.path.join(workdir, "cut"))
+                if progress:
+                    progress({"stage": "build_reel",
+                              "clips": len(chunk_paths)})
+                reel = footage_mod.build_reel(chunk_paths, reel_path)
+                footage_provider = "custom (%s)" % (
+                    override_clip.get("name") or "file")
+                clips = [{
+                    "path": None,
+                    "id": override_clip.get("name") or "custom footage",
+                    "duration": probe_duration_seconds(src),
+                    "user": "custom footage (see render log)",
+                }]
+            else:
+                queries = [
+                    "%s landscape" % country_name,
+                    "%s nature" % country_name,
+                    "%s aerial" % country_name,
+                    "%s city" % country_name,
+                    "%s 4k" % country_name,
+                    "%s flag" % country_name,
+                ] + COUNTRY_EXTRA_QUERIES.get(
+                    country_name.strip().lower(), [])
+                if progress:
+                    progress({"stage": "collect_footage",
+                              "country": country_name, "attempt": attempt})
+                # Sigurd, 02.12: clip tags must confirm the target country —
+                # fuzzy search alone put wrong-country clips in anthems.
+                # min_clips: the reel changes clip ~every 10 s, so a long
+                # anthem needs many clips, not a few long ones.
+                min_clips = min(30, max(
+                    8, int(math.ceil(float(audio_seconds) / 10.0))))
+                clips = footage_mod.collect_clips(
+                    provider, queries,
+                    os.path.join(workdir,
+                                 "raw" if attempt == 1 else "raw%d" % attempt),
+                    max(float(audio_seconds), 60.0),
+                    require_tags=_country_footage_tokens(country_name),
+                    min_clips=min_clips,
+                    seed=attempt)
+                if progress:
+                    progress({"stage": "build_reel", "clips": len(clips),
+                              "attempt": attempt})
+                # Sigurd, 02.12: cut the reel ~every 10 s, snapped to the
+                # music's beats when possible (fixed 10 s cuts, then plain
+                # build_reel, on any error).
+                try:
+                    segments, beat_sync = footage_mod.beat_segments(
+                        audio_dest, total=float(audio_seconds))
+                    reel = footage_mod.build_reel_timed(
+                        [c["path"] for c in clips], reel_path, segments,
+                        seed=attempt * 7919)
+                except Exception:
+                    segments, beat_sync = None, False
+                    reel = footage_mod.build_reel(
+                        [c["path"] for c in clips], reel_path)
+            # AI QC gate: the model watches + listens (skipped in test mode)
+            if not test_seconds and ai_qc_mod.credentials_available():
+                if progress:
+                    progress({"stage": "ai_qc", "attempt": attempt,
+                              "country": country_name})
+                verdict = ai_qc_mod.qc_render(
+                    reel, audio_dest, ai_qc_ctx, workdir)
+                qc_attempts.append(verdict)
+                if not verdict.get("ok"):
+                    continue  # rejected: discard attempt, retry new footage
+            break
+        if qc_attempts and not qc_attempts[-1].get("ok"):
+            # every attempt was rejected by the AI QC: count the failure
+            # and (after AI_QC_MAX_FAILURES) block the item in the queue
+            fails = queue.setdefault("qc_failures", {})
+            n = _qc_failure_count(queue, target["key"]) + 1
+            fails[target["key"]] = {
+                "count": n,
+                "last": _oslo_now().isoformat(),
+                "attempts": qc_attempts[-3:],
+            }
+            _write_json(drive, anthems_id, ANTHEM_QUEUE_FILE, queue, queue_fid)
+            return {
+                "skipped": True,
+                "reason": "AI QC rejected all %d attempt(s): %s" % (
+                    len(qc_attempts), _qc_issues_summary(qc_attempts)),
+                "country": country_name,
+                "key": target["key"],
+                "ai_qc": qc_attempts,
+                "qc_blocked": _qc_blocked(queue, target["key"]),
+            }
+        footage_mod.render_footage_video(
+            reel, [audio_dest], out_path,
+            duration=audio_seconds,
+            test_seconds=test_seconds or None,
+            progress=(lambda info: progress(
+                dict(info, stage="render"))
+            ) if progress else None,
+        )
     except Exception as exc:  # noqa: BLE001 - skip, never still-fallback
         return {"skipped": True,
                 "reason": "footage pipeline failed: %s" % exc,
@@ -1365,6 +1493,11 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
         "audio_license": audio_info.get("license"),
         "audio_seconds": audio_seconds,
         "audio_qc": qc,
+        "ai_qc": qc_attempts or None,
+        "cut_segments": len(segments) if segments else None,
+        "cut_avg_seconds": (round(float(audio_seconds) / len(segments), 1)
+                            if segments else None),
+        "beat_sync": beat_sync,
         "target_date": target.get("target_date"),
         "visual": "footage",
         "footage_provider": footage_provider,
@@ -1502,6 +1635,23 @@ def _selftest_impl():
         reel, [wav], out, duration=10, test_seconds=10)
     duration = video.probe_duration_seconds(out)
 
+    # AI QC (Sigurd, 02.12): report key presence; when bound, run one
+    # live vision call on sampled reel frames to prove the gate works.
+    from worker.rendering import ai_qc as ai_qc_mod
+    ai_qc_report = {"credentials": ai_qc_mod.credentials_available()}
+    if ai_qc_report["credentials"]:
+        try:
+            frames = ai_qc_mod.extract_frames(
+                reel, os.path.join(workdir, "qc_frames"), count=4)
+            ai_qc_report["live_vision_qc"] = ai_qc_mod.vision_qc(
+                frames, {"title": "Selftest Tone",
+                         "country": "Testland",
+                         "kind": "selftest",
+                         "subtitle": "synthetic lavfi clips",
+                         "audio_file": "tone.wav"})
+        except Exception as exc:  # noqa: BLE001 - selftest stays green
+            ai_qc_report["live_vision_qc"] = {"error": str(exc)[:200]}
+
     return {
         "ffmpeg": "ok",
         "footage": "ok",
@@ -1514,6 +1664,7 @@ def _selftest_impl():
         "youtube_credentials": youtube_client.credentials_available(),
         "pexels_credentials": pexels_client.credentials_available(),
         "pixabay_credentials": pixabay_client.credentials_available(),
+        "ai_qc": ai_qc_report,
     }
 
 
@@ -1670,7 +1821,8 @@ def _anthem_queue_pending_impl(root_folder_id):
     # only items eligible today count (target-dated ones wait for
     # their window, e.g. Bastille Day, and must not defer albums)
     return sum(1 for item in order
-               if item["key"] not in done and _item_eligible(item))
+               if item["key"] not in done and _item_eligible(item)
+               and not _qc_blocked(queue, item["key"]))
 
 
 @activity(start_to_close_timeout=timedelta(minutes=10), retry_policy_max_attempts=2)

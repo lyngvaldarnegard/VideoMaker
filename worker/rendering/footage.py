@@ -13,6 +13,14 @@ MAX_CLIP_SECONDS = 45.0
 FADE_SECONDS = 0.5
 MIN_REEL_SECONDS = 60.0
 
+# Sigurd, 02.12.2026: clips should change about every 10 s, preferably
+# snapped to musical beats (onsets) so cuts land on the music.
+CUT_TARGET_SECONDS = 10.0
+CUT_MIN_SECONDS = 6.0
+CUT_MAX_SECONDS = 14.0
+CUT_SNAP_SECONDS = 3.0
+MAX_TIMED_SEGMENTS = 40
+
 
 def _run(cmd):
     proc = subprocess.run(cmd, capture_output=True, text=True)
@@ -167,6 +175,123 @@ def build_reel(clip_paths, reel_path):
     return reel_path
 
 
+def _audio_onsets(audio_path, sr=8000, hop=0.02):
+    """Decode audio to mono PCM and return onset times (seconds).
+
+    An onset is a frame whose mean-square energy rises well above the
+    recent local average (a percussive start / musical beat). Pure
+    stdlib; ~8 kHz keeps the Python loop fast even for long audio.
+    """
+    import array
+    proc = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", audio_path,
+         "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"],
+        capture_output=True,
+    )
+    data = proc.stdout
+    if not data:
+        return []
+    samples = array.array("h")
+    samples.frombytes(data[: (len(data) // 2) * 2])
+    frame = max(1, int(sr * hop))
+    energies = []
+    for i in range(0, len(samples) - frame, frame):
+        acc = 0
+        for x in samples[i:i + frame]:
+            acc += x * x
+        energies.append(acc / frame)
+    onsets = []
+    window = 25  # ~0.5 s of history
+    for i in range(1, len(energies)):
+        start = max(0, i - window)
+        local = sum(energies[start:i]) / max(1, i - start)
+        if local > 0 and energies[i] > 1.5 * local \
+                and energies[i] > 1.2 * energies[i - 1]:
+            onsets.append(i * hop)
+    return onsets
+
+
+def beat_segments(audio_path, target=CUT_TARGET_SECONDS, total=None):
+    """Segment durations (~`target` s each) snapped to musical onsets.
+
+    Lays a grid of n segments over `total` seconds, snaps every interior
+    boundary to the nearest onset within +/- CUT_SNAP_SECONDS, clamps
+    each segment to [CUT_MIN_SECONDS, CUT_MAX_SECONDS] and rescales so
+    the segments sum to `total`. Falls back to a fixed grid when onset
+    detection yields nothing. Returns (segments, beat_snapped).
+    """
+    from worker.rendering.video import probe_duration_seconds
+    if total is None:
+        total = probe_duration_seconds(audio_path)
+    total = float(total)
+    if total <= 0:
+        return [CUT_TARGET_SECONDS], False
+    n = max(1, min(MAX_TIMED_SEGMENTS, int(round(total / float(target)))))
+    try:
+        onsets = _audio_onsets(audio_path)
+    except Exception:
+        onsets = []
+    boundaries = [0.0]
+    snapped_any = False
+    for i in range(1, n):
+        b = total * i / float(n)
+        if onsets:
+            best = None
+            for o in onsets:
+                if abs(o - b) <= CUT_SNAP_SECONDS and (
+                        best is None or abs(o - b) < abs(best - b)):
+                    best = o
+            if best is not None:
+                b = best
+                snapped_any = True
+        boundaries.append(b)
+    boundaries.append(total)
+    segments = []
+    for i in range(len(boundaries) - 1):
+        seg = boundaries[i + 1] - boundaries[i]
+        segments.append(min(CUT_MAX_SECONDS,
+                            max(CUT_MIN_SECONDS, seg)))
+    ssum = sum(segments)
+    if ssum > 0:
+        segments = [s * total / ssum for s in segments]
+    return segments, snapped_any
+
+
+def build_reel_timed(clip_paths, reel_path, segments, seed=20261202):
+    """Build a reel where the cut points follow `segments` (from
+    beat_segments): one segment per cut, each taken at a random offset
+    inside a (shuffled) source clip. Clips change ~every 10 s and the
+    cuts land on beats when beat_segments snapped them."""
+    import random
+    from worker.rendering.video import _concat_list, probe_duration_seconds
+
+    if not clip_paths:
+        raise ValueError("build_reel_timed: no clips")
+    rng = random.Random(seed)
+    clips = list(clip_paths)
+    rng.shuffle(clips)
+    workdir = os.path.dirname(reel_path) or "."
+    norm_paths = []
+    for i, seg in enumerate(segments, 1):
+        src = clips[(i - 1) % len(clips)]
+        dur = probe_duration_seconds(src)
+        start = rng.uniform(0.0, max(0.0, dur - seg)) if dur > seg else 0.0
+        dest = os.path.join(workdir, "tcut_%03d.mp4" % i)
+        normalize_clip(src, dest, max_seconds=seg, start=start)
+        norm_paths.append(dest)
+    list_path = reel_path + ".concat.txt"
+    _concat_list(norm_paths, list_path)
+    _run([
+        "ffmpeg", "-y",
+        "-f", "concat", "-safe", "0",
+        "-i", list_path,
+        "-c", "copy",
+        reel_path,
+    ])
+    os.remove(list_path)
+    return reel_path
+
+
 def render_footage_video(reel_path, audio_paths, out_path, duration,
                          audio_bitrate="160k", test_seconds=None,
                          progress=None):
@@ -291,7 +416,8 @@ def _tags_match(tags, tokens):
     return False
 
 
-def collect_clips(pexels, queries, workdir, target_seconds, require_tags=None):
+def collect_clips(pexels, queries, workdir, target_seconds, require_tags=None,
+                  min_clips=0, seed=None):
     """Search Pexels and download clips until target_seconds is reached.
 
     require_tags: when set (list of tokens), a clip is downloaded only
@@ -299,22 +425,37 @@ def collect_clips(pexels, queries, workdir, target_seconds, require_tags=None):
     Results without tags are skipped — wrong-country footage must never
     be published, so an unverifiable clip is treated as a non-match.
 
+    min_clips: keep collecting until at least this many clips are in
+    (Sigurd, 02.12: the reel changes clip ~every 10 s, so a 5-minute
+    anthem needs ~30 clips, not 3 long ones).
+
+    seed: when set, each query's results are shuffled with this seed so
+    QC-retry attempts get a different clip mix.
+
     Returns [{path, id, duration, user}, ...]. Raises if under
     MIN_REEL_SECONDS of footage could be collected.
     """
+    import random
     os.makedirs(workdir, exist_ok=True)
+    rng = random.Random(seed) if seed is not None else None
     seen = set()
     clips = []
     total = 0.0
+
+    def _done():
+        return total >= target_seconds and len(clips) >= min_clips
+
     for query in queries:
-        if total >= target_seconds:
+        if _done():
             break
         try:
             results = pexels.search_videos(query)
         except Exception:
             continue
+        if rng is not None:
+            rng.shuffle(results)
         for v in results:
-            if v["id"] in seen or total >= target_seconds:
+            if v["id"] in seen or _done():
                 continue
             seen.add(v["id"])
             if require_tags and not _tags_match(v.get("tags"), require_tags):
@@ -343,9 +484,10 @@ def collect_clips(pexels, queries, workdir, target_seconds, require_tags=None):
                 "qc": qc,
             })
             total += v["duration"]
-    if total < MIN_REEL_SECONDS:
+    if total < MIN_REEL_SECONDS or len(clips) < min_clips:
         raise RuntimeError(
-            "insufficient footage found (%.0fs of %.0fs target)"
-            % (total, target_seconds)
+            "insufficient footage found (%.0fs of %.0fs target, "
+            "%d clips of %d min)"
+            % (total, target_seconds, len(clips), min_clips)
         )
     return clips
