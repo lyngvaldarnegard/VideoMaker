@@ -641,6 +641,31 @@ def _read_schedule(drive, anthems_id):
     return (sched or {"entries": []}), fid
 
 
+def _read_schedule_live(drive, anthems_id):
+    """SCHEDULE.json synced against YouTube itself (Sigurd, 02.12.2026:
+    the channel is the source of truth for taken 12:00 Oslo slots, not
+    the local file). Entries whose video no longer exists on the channel
+    (deleted in Studio) are dropped and the file is rewritten. Returns
+    (sched, fid, yt_error_or_None); on any YouTube failure the local
+    schedule is returned unchanged so the run degrades gracefully."""
+    sched, fid = _read_schedule(drive, anthems_id)
+    try:
+        from worker.integrations import youtube_client
+        if not youtube_client.credentials_available():
+            return sched, fid, "no youtube creds"
+        up = youtube_client.YouTubeUploader()
+        vids = up.list_scheduled_videos()
+        live_ids = {v.get("video_id") for v in vids}
+        entries = [e for e in (sched.get("entries") or [])
+                   if e.get("youtube_video_id") in live_ids]
+        if len(entries) != len(sched.get("entries") or []):
+            sched["entries"] = entries
+            _write_json(drive, anthems_id, SCHEDULE_FILE, sched, fid)
+        return sched, fid, None
+    except Exception as exc:
+        return sched, fid, str(exc)
+
+
 def _scheduled_future_count(sched, now=None):
     """Entries publishing inside the live buffer window (now .. now +
     SCHEDULE_TARGET_DAYS). Far-future target-dated entries (Bastille
@@ -1274,7 +1299,7 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
     # Target-dated items (Bastille Day collection) publish on their
     # target date, not on the next daily slot.
     if target.get("target_date") and publish_at:
-        sched_now, _sfid = _read_schedule(drive, anthems_id)
+        sched_now, _sfid, _yterr = _read_schedule_live(drive, anthems_id)
         slot = _slot_on_or_after(sched_now, target["target_date"])
         if slot:
             publish_at = slot
@@ -1861,7 +1886,7 @@ def _buffer_status_impl(root_folder_id):
     from worker.integrations import drive_client
     drive = drive_client.DriveWriter()
     anthems_id = _ensure_child_folder(drive, root_folder_id, ANTHEM_FOLDER_NAME)
-    sched, _fid = _read_schedule(drive, anthems_id)
+    sched, _fid, _yterr = _read_schedule_live(drive, anthems_id)
     n = _scheduled_future_count(sched)
     return {
         "scheduled_future": n,
