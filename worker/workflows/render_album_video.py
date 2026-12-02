@@ -1575,7 +1575,7 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
     # Sigurd, 02.12.2026: the run checks its OWN render before anything
     # is uploaded or marked done. Failure = skipped, stays undone.
     from worker.rendering.video import verify_render
-    _ver = verify_render(out_path, expected_duration=audio_seconds)
+    _ver = verify_render(out_path, expected_duration=(None if test_seconds else audio_seconds))
     log["self_check"] = _ver
     if not _ver["ok"]:
         return {"skipped": True,
