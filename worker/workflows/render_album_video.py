@@ -1631,28 +1631,10 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
     log["drive_file_name"] = up.get("name")
     log["youtube_uploaded"] = False
 
-    # Sigurd, 02.12.2026: in buffer mode NOTHING is uploaded to YouTube
-    # before the 2-hourly automation run has reviewed the dumped frames
-    # (ANTHEM_QC - *.jpg) and written review[key]="ok" into
-    # ANTHEM_QUEUE.json. review_upload mode then publishes it.
-    if publish_at:
-        _nf = _dump_qc_frames(drive, anthems_id, out_path, target["title"],
-                              audio_seconds, workdir)
-        log["qc_frames"] = _nf
-        log["held_for_review"] = True
-        log_file = drive.upload_json(
-            anthems_id, ANTHEM_LOG_PREFIX + target["title"] + ".json", log)
-        log["render_log_id"] = log_file["id"]
-        queue["pending_review"] = queue.get("pending_review") or {}
-        queue["pending_review"][target["key"]] = {
-            "render_log_id": log_file["id"],
-            "drive_file_id": up["id"],
-            "title": meta["title"],
-            "country": country_name,
-            "frames": _nf,
-        }
-        _write_json(drive, anthems_id, ANTHEM_QUEUE_FILE, queue, queue_fid)
-        return log
+    # Sigurd, chat 02.12.2026 (evening): the pending_review hold is REMOVED.
+    # No review step before upload — the deterministic self_check above gates
+    # the upload. One video per anthem: upload -> schedule slot -> queue done,
+    # so a scan can never re-render and re-hold the same key in a loop.
 
     if youtube_client.credentials_available():
         if float(audio_seconds or 0) > MAX_YT_UPLOAD_SECONDS:
