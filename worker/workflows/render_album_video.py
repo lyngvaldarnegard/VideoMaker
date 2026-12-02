@@ -1005,8 +1005,8 @@ ANTHEM_FACTS = {
 
 
 def _footage_source_line(country, clips=None, provider=None, recipe=None):
-    \"\"\"Sigurd 02.12.2026 (BINDING): name the ACTUAL footage sources — provider,
-    license, site and clip IDs — never a generic Pexels/Pixabay line.\"\"\"
+    """Sigurd 02.12.2026 (BINDING): name the ACTUAL footage sources — provider,
+    license, site and clip IDs — never a generic Pexels/Pixabay line."""
     if recipe and recipe.get("footage"):
         return "Video footage: %s" % recipe["footage"]
     if clips:
