@@ -198,6 +198,7 @@ GENERIC_TAGS = [
 
 ANTHEM_FOLDER_NAME = "Anthems"
 ANTHEM_QUEUE_FILE = "ANTHEM_QUEUE.json"
+ANTHEM_RECIPES_FILE = "ANTHEM_RECIPES.json"
 ANTHEM_CATALOG_FILE = "ANTHEM_CATALOG.json"
 ANTHEM_LOG_PREFIX = "ANTHEM_RENDER - "
 
@@ -959,7 +960,7 @@ def _build_metadata(album_name, theme, marker, chap_data, total_seconds):
     }
 
 
-def _anthem_metadata(target, audio_info):
+def _anthem_metadata(target, audio_info, wikipedia_url=None):
     music_credit = "Music: %s — %s (source: Wikimedia Commons)" % (
         audio_info.get("artist") or "unknown artist",
         audio_info.get("license") or "free license",
@@ -982,8 +983,12 @@ def _anthem_metadata(target, audio_info):
             "anthem", "hymn", "instrumental", "flag",
             "%s national anthem" % country.lower(),
         ]
+    wiki = wikipedia_url or (
+        "https://en.wikipedia.org/wiki/" + target["title"].replace(" ", "_"))
     lines = [
         intro,
+        "",
+        "Wikipedia: %s" % wiki,
         "",
         music_credit,
         "Video footage: real-world clips of %s via Pexels/Pixabay (free licenses)." % country,
@@ -1243,6 +1248,23 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
 
     country_name = target["country"]
 
+    # Sigurd, 02.12.2026 - AI-PREPARED RECIPES: when the automation's AI
+    # run has written a recipe for this queue item into ANTHEM_RECIPES.json
+    # (chosen Commons audio, vision-verified clips with exact cut points),
+    # the worker executes that recipe exactly instead of searching footage
+    # itself. The AI does the content choices; the worker is mechanical.
+    recipe = None
+    try:
+        recipes, _rfid = _read_or_create(
+            drive, anthems_id, ANTHEM_RECIPES_FILE, {})
+        pool = recipes.get("recipes") if isinstance(
+            recipes.get("recipes"), dict) else recipes
+        recipe = (pool or {}).get(target["key"])
+        if recipe and recipe.get("audio_file"):
+            target["audio_file"] = recipe["audio_file"]
+    except Exception:
+        recipe = None
+
     # Target-dated items (Bastille Day collection) publish on their
     # target date, not on the next daily slot.
     if target.get("target_date") and publish_at:
@@ -1267,7 +1289,8 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
         override_clip = None
 
     provider, footage_provider = _footage_provider()
-    if not test_seconds and provider is None and override_clip is None:
+    if (not test_seconds and provider is None and override_clip is None
+            and not (recipe and recipe.get("clips"))):
         return {"skipped": True,
                 "reason": FOOTAGE_MISSING_REASON,
                 "country": country_name}
@@ -1354,7 +1377,7 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
         "audio_file": target.get("audio_file") or "",
     }
     try:
-        max_attempts = 1 if test_seconds else max(
+        max_attempts = 1 if (test_seconds or recipe) else max(
             1, int(os.environ.get("AI_QC_MAX_ATTEMPTS", "2")))
     except ValueError:
         max_attempts = 2
@@ -1393,6 +1416,43 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                     "duration": probe_duration_seconds(src),
                     "user": "custom footage (see render log)",
                 }]
+            elif recipe and recipe.get("clips"):
+                # execute the AI-prepared recipe exactly: download each
+                # chosen clip, cut [start, start+duration], concat in order
+                if progress:
+                    progress({"stage": "recipe_footage",
+                              "country": country_name})
+                import requests as _requests
+                paths = []
+                for i, rc in enumerate(recipe["clips"]):
+                    try:
+                        raw = os.path.join(workdir, "rc_%03d.mp4" % i)
+                        r = _requests.get(str(rc.get("url") or ""),
+                                          timeout=180, stream=True)
+                        r.raise_for_status()
+                        with open(raw, "wb") as fh:
+                            for chunk in r.iter_content(1024 * 1024):
+                                fh.write(chunk)
+                        qc2 = footage_mod.qc_clip(raw)
+                        if not qc2.get("ok"):
+                            continue
+                        du = float(rc.get("duration") or 10.0)
+                        start = float(rc.get("start") or 0.0)
+                        cut = os.path.join(workdir, "cut_%03d.mp4" % i)
+                        footage_mod.normalize_clip(
+                            raw, cut, max_seconds=du, start=start)
+                        paths.append(cut)
+                        clips.append({
+                            "path": cut, "id": rc.get("id"),
+                            "user": rc.get("user") or "",
+                            "duration": du, "start": start, "qc": qc2})
+                    except Exception:
+                        continue
+                if not paths:
+                    raise RuntimeError("recipe: all clips failed download/cut")
+                reel = footage_mod.build_reel(paths, reel_path)
+                footage_provider = "recipe (%d AI-chosen clips)" % len(paths)
+                segments, beat_sync = None, False
             else:
                 queries = [
                     "%s landscape" % country_name,
@@ -1481,10 +1541,12 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                 "country": country_name,
                 "key": target["key"]}
 
-    meta = _anthem_metadata(target, audio_info)
+    meta = _anthem_metadata(
+        target, audio_info, wikipedia_url=(recipe or {}).get("wikipedia"))
     log = {
         "type": target["kind"],
         "key": target["key"],
+        "recipe": bool(recipe),
         "title": target["title"],
         "country": country_name,
         "audio_file": target["audio_file"],
