@@ -1572,6 +1572,17 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                 "country": country_name,
                 "key": target["key"]}
 
+    # Sigurd, 02.12.2026: the run checks its OWN render before anything
+    # is uploaded or marked done. Failure = skipped, stays undone.
+    from worker.rendering.video import verify_render
+    _ver = verify_render(out_path, expected_duration=audio_seconds)
+    log["self_check"] = _ver
+    if not _ver["ok"]:
+        return {"skipped": True,
+                "reason": "self-check failed: %s" % "; ".join(_ver["reasons"]),
+                "country": country_name, "key": target["key"],
+                "self_check": _ver}
+
     meta = _anthem_metadata(
         target, audio_info, wikipedia_url=(recipe or {}).get("wikipedia"))
     log = {
@@ -1638,6 +1649,22 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                     publish_at=publish_at)
                 log["youtube_uploaded"] = True
                 log["youtube_video_id"] = res.get("id")
+                # Sigurd, 02.12: confirm on YouTube itself that the video
+                # exists with the right privacy/publishAt before done.
+                try:
+                    _live = {v.get("video_id"): v
+                             for v in uploader.list_scheduled_videos()}
+                    _v = _live.get(res.get("id"))
+                    log["yt_verified"] = bool(_v)
+                    if _v:
+                        log["yt_privacy"] = _v.get("privacy_status")
+                        log["yt_publish_at"] = _v.get("publish_at")
+                    if _v is None or (publish_at and _v and
+                                      not str(_v.get("publish_at") or "").startswith(publish_at[:16])):
+                        log["youtube_error"] = "yt verify: video not found or publishAt mismatch"
+                except Exception as exc:
+                    log["yt_verified"] = False
+                    log["yt_verify_error"] = str(exc)
                 # per-country playlist (Sigurd, 01.12.2026): find or create
                 # the playlist named after the country, add the video
                 try:
