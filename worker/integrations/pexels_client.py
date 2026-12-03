@@ -40,7 +40,8 @@ def search_videos(query, per_page=20):
         ]
         if not files:
             continue
-        f = sorted(files, key=lambda x: x.get("height") or 0)[0]
+        capped = [f for f in files if (f.get("height") or 0) <= 1080]
+        f = sorted(capped or files, key=lambda x: x.get("height") or 0)[-1]
         out.append({
             "id": v["id"],
             "url": f["link"],
