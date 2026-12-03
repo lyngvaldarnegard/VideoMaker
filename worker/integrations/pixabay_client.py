@@ -44,7 +44,8 @@ def search_videos(query, per_page=40):
                 variants.append(variant)
         if not variants:
             continue
-        f = sorted(variants, key=lambda x: x.get("height") or 0)[0]
+        capped = [v for v in variants if (v.get("height") or 0) <= 1080]
+        f = sorted(capped or variants, key=lambda x: x.get("height") or 0)[-1]
         out.append({
             "id": v["id"],
             "url": f["url"],
