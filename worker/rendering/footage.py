@@ -168,7 +168,7 @@ def normalize_clip(src, dest, max_seconds=MAX_CLIP_SECONDS, start=0.0):
         "-i", src,
         "-vf", vf,
         "-an",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
         "-pix_fmt", "yuv420p", "-r", str(FPS),
         dest,
     ]
