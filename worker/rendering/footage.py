@@ -7,8 +7,8 @@ import os
 import subprocess
 
 FPS = 24
-WIDTH = 1280
-HEIGHT = 720
+WIDTH = 1920
+HEIGHT = 1080
 # Sigurd, 02.12.2026 (chat): NO FADE STAGE AT ALL - the old zero
 # fade constant is removed; no fade filter is ever applied, not even
 # a zero-length one. Clips are cut and concatenated raw; the only
