@@ -17,7 +17,10 @@ def credentials_available():
 
 
 def search_videos(query, per_page=40):
-    """Search videos; return list of smallest >=720p MP4s.
+    """Search videos; return list of best available MP4s (tallest
+
+    variant, capped at 1080p — Sigurd, 03.12.2026: use the highest
+    quality possible, never the smallest).
 
     `tags` is included so callers can verify the clip actually matches
     the search intent (Pixabay's fuzzy search returns clips from other
