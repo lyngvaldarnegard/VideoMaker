@@ -342,7 +342,7 @@ def build_reel_timed(clip_paths, reel_path, segments, seed=20261202):
 
 
 def render_footage_video(reel_path, audio_paths, out_path, duration,
-                         audio_bitrate="160k", test_seconds=None,
+                         audio_bitrate="256k", test_seconds=None,
                          progress=None):
     """Loop the reel over the full audio, encode the final MP4.
 
