@@ -1,4 +1,4 @@
-"""Album-video pipeline for Essays Europa Music.
+"""Album-video pipeline for Etesiai Echo.
 
 One workflow, four modes:
   - selftest: exercises ffmpeg + footage + chapters in the container,
@@ -1057,7 +1057,7 @@ def _anthem_metadata(target, audio_info, wikipedia_url=None, clips=None, footage
         music_credit,
         _footage_source_line(country, clips, footage_provider, recipe),
         "",
-        "Video by Essays Europa Music. Subscribe for national anthems and original music.",
+        "Video by Etesiai Echo. Subscribe for national anthems and original music.",
     ]
     description = "\n".join(lines)
     while len(description.encode("utf-8")) > 4900 and clips:
