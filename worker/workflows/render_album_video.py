@@ -750,7 +750,7 @@ def _synthetic_clips(workdir, count=2, seconds=5):
         src = os.path.join(workdir, "synthetic_%d.mp4" % i)
         footage_mod._run([
             "ffmpeg", "-y",
-            "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24",
+            "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=24",
             "-t", str(seconds), "-an",
             "-c:v", "libx264", "-preset", "veryfast",
             "-pix_fmt", "yuv420p", src,
