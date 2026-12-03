@@ -260,7 +260,7 @@ class YouTubeUploader:
                     "title": title,
                     "description": (
                         "National anthems and songs related to %s "
-                        "from Essays Europa Music." % title
+                        "from Etesiai Echo." % title
                     ),
                 },
                 "status": {"privacyStatus": "public"},
