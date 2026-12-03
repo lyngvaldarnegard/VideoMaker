@@ -7,8 +7,8 @@ import hashlib
 import struct
 import zlib
 
-W = 1280
-H = 720
+W = 1920
+H = 1080
 
 THEME_PALETTES = {
     "lofi": ((64, 52, 84), (222, 184, 138)),
