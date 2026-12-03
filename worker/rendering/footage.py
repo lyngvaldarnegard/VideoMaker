@@ -125,7 +125,7 @@ def _run_with_progress(cmd, total_seconds, progress, min_interval=15.0):
 
 
 def normalize_clip(src, dest, max_seconds=MAX_CLIP_SECONDS, start=0.0):
-    """Re-encode a clip to 1280x720@24fps, capped, hard cut (no fade), no audio.
+    """Re-encode a clip to 1920x1080@24fps, capped, hard cut (no fade), no audio.
 
     start > 0 seeks into the source first (input seek, fast).
     """
