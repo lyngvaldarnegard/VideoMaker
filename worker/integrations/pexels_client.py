@@ -19,7 +19,10 @@ def _headers():
 
 
 def search_videos(query, per_page=20):
-    """Search landscape videos; return list of smallest >=720p MP4s."""
+    """Search landscape videos; return list of best available MP4s
+
+    (tallest variant, capped at 1080p — Sigurd, 03.12.2026: use the
+    highest quality possible, never the smallest)."""
     r = requests.get(
         SEARCH_URL,
         params={
