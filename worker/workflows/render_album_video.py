@@ -1334,17 +1334,6 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
     except Exception:
         recipe = None
 
-    # Sigurd, 03.12.2026 (BINDING): NO RECIPE, NO VIDEO. The worker never
-    # self-selects content. Without an AI-written recipe for this exact
-    # queue key in ANTHEM_RECIPES.json (with chosen clips) the worker
-    # STOPS here: skipped, nothing rendered, nothing uploaded. The
-    # automation run (Vibe) must write the recipe first.
-    if not test_seconds and not (recipe and recipe.get("clips")):
-        return {"skipped": True,
-                "reason": "no recipe with clips for key '%s' in ANTHEM_RECIPES.json - worker stopped (Sigurd 03.12.2026)" % target["key"],
-                "country": country_name,
-                "key": target["key"]}
-
     # Target-dated items (Bastille Day collection) publish on their
     # target date, not on the next daily slot.
     if target.get("target_date") and publish_at:
@@ -1367,6 +1356,21 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                 break
     except Exception:
         override_clip = None
+
+    # Sigurd, 03.12.2026 (BINDING): NO RECIPE, NO VIDEO. The worker never
+    # self-selects footage. Without an AI-written recipe for this exact
+    # queue key in ANTHEM_RECIPES.json the worker STOPS here (skipped,
+    # nothing rendered, nothing uploaded). The only allowed footage
+    # sources are the recipe's own 'clips' list or a Drive footage
+    # override file ("<Country> - footage.*") referenced by the recipe.
+    # The automation run (Vibe) must write the recipe first.
+    if not test_seconds and (
+            not recipe
+            or (not recipe.get("clips") and override_clip is None)):
+        return {"skipped": True,
+                "reason": "no recipe for key '%s' in ANTHEM_RECIPES.json (or recipe without clips/Drive footage override) - worker stopped (Sigurd 03.12.2026)" % target["key"],
+                "country": country_name,
+                "key": target["key"]}
 
     provider, footage_provider = _footage_provider()
     if (not test_seconds and provider is None and override_clip is None
