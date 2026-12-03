@@ -203,7 +203,7 @@ def extract_frames(video_path, out_dir, count=10, width=640):
 
 VISION_SYSTEM = (
     "You are the strict quality-control reviewer for the YouTube channel "
-    "'Essays Europa Music', which publishes national anthems and famous "
+    "'Etesiai Echo', which publishes national anthems and famous "
     "public-domain songs over real-world stock footage. You judge ONLY "
     "whether the video content makes sense for the song. Output ONLY a "
     "valid JSON object, no markdown fences, no commentary."
@@ -338,7 +338,7 @@ def audio_qc(audio_path, context, workdir):
             (context.get("country") or "").strip().lower())
         prompt = (
             "You are reviewing the AUDIO of a music video for the YouTube "
-            "channel 'Essays Europa Music'.\n"
+            "channel 'Etesiai Echo'.\n"
             "Expected piece: \"%s\" — %s of %s.\n"
             "Expected sung language: %s.\n"
             "Audio source file: %s\n\n"
