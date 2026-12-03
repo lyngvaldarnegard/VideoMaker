@@ -376,7 +376,7 @@ def render_footage_video(reel_path, audio_paths, out_path, duration,
     return out_path
 
 
-def qc_clip(path, min_seconds=2.0, min_width=960, max_black_fraction=0.05):
+def qc_clip(path, min_seconds=2.0, min_width=1280, max_black_fraction=0.05):
     """Lightweight footage check (Sigurd, 02.12.2026, tightened in
     chat same day): probe resolution and duration, and scan the WHOLE
     clip for black/broken frames (any single black run > 1 s or more
