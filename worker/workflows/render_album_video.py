@@ -396,6 +396,14 @@ FAMOUS_SONGS_EXTRA = [
         "subtitle": "Italian partisan song",
         "audio_file": "File:Bella ciao, Representative Orchestra of Serbian Guards (ROG).ogg",
     },
+    # --- Daloy Politsey (Sigurd, 05.12) - paired with the Russia anthem
+    # video: two videos publishing at the SAME slot (recipe "same_slot_as") ---
+    {
+        "key": "Daloy Politsey (In Ale Gasn)",
+        "country": "Russia",
+        "subtitle": "Yiddish anarchist protest song (PD melody Ukhar-kupets); video uses Ukraine-war footage",
+        "audio_override": "Daloy Politsey - audio.wav",
+    },
     # --- The Internationale, all translations with audio on Wikipedia/Commons ---
     {"key": "The Internationale (French)", "country": "France",
      "subtitle": "Original French version (PD recording)",
@@ -854,6 +862,12 @@ def _load_anthem_catalog(drive, anthems_id):
     return entries
 
 
+# Sigurd, 05.12.2026 (chat): queue items in PAIRED_AFTER are ordered
+# immediately after their partner key, so a pair renders back-to-back in
+# the same scan and both videos publish at the SAME slot.
+PAIRED_AFTER = {"song: Daloy Politsey (In Ale Gasn)": "Russia"}
+
+
 def _anthem_queue_order(anthems, songs):
     """Queue order (Sigurd, 02.12.2026): ALL national anthems first,
     GDP largest first (see worker/integrations/gdp_order.py); famous
@@ -873,6 +887,19 @@ def _anthem_queue_order(anthems, songs):
 
     order = sorted(anthems, key=sort_key)
     order.extend(songs)
+    # Sigurd, 05.12.2026 (chat): PAIRED_AFTER moves a paired item right
+    # after its partner (two videos going up at the same time).
+    for _key, _partner in PAIRED_AFTER.items():
+        _item = next((i for i in order if i["key"] == _key), None)
+        if _item is None:
+            continue
+        order.remove(_item)
+        _pos = next((i for i, x in enumerate(order) if x["key"] == _partner),
+                    None)
+        if _pos is None:
+            order.append(_item)
+        else:
+            order.insert(_pos + 1, _item)
     return order
 
 
@@ -1355,6 +1382,21 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
         if slot:
             publish_at = slot
 
+    # Sigurd, 05.12.2026 (chat): recipe "same_slot_as" = publish THIS
+    # video at the SAME publishAt slot as the given queue key (two
+    # videos going up at the same time - e.g. Russia anthem + Daloy
+    # Politsey). Partner slot read from the live-synced SCHEDULE.json;
+    # the LAST matching entry wins (fresh renders append at the end).
+    if recipe and recipe.get("same_slot_as") and publish_at:
+        sched_p, _sfid2, _yterr2 = _read_schedule_live(drive, anthems_id)
+        _other = str(recipe["same_slot_as"])
+        _slot = None
+        for _e in (sched_p.get("entries") or []):
+            if _e.get("key") == _other and _e.get("publish_at"):
+                _slot = _e["publish_at"]
+        if _slot:
+            publish_at = _slot
+
     # ---- per-country custom footage (Sigurd, 01.12): a file named
     # "<country> - footage.<ext>" in the Anthems folder overrides the
     # stock-footage search for that country (e.g. "France - footage.webm",
@@ -1589,6 +1631,11 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                         qc2 = footage_mod.qc_clip(raw)
                         if not qc2.get("ok"):
                             continue
+                        # Sigurd, 05.12.2026 (BINDING): footage must be
+                        # HORIZONTAL and fill the whole screen - portrait
+                        # clips (height > width) are rejected outright.
+                        if (qc2.get("height") or 0) > (qc2.get("width") or 0):
+                            continue
                         # Sigurd 05.12 (BINDING): every clip 5-10 s, ~5 s —
                         # EXCEPT the last clip when marked scenic_end:
                         # a longer scenic cut plays at the very end
@@ -1610,6 +1657,11 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                         continue
                 if not paths:
                     raise RuntimeError("recipe: all clips failed download/cut")
+                if len(paths) < 10:
+                    raise RuntimeError(
+                        "recipe: only %d usable clips (portrait/failed clips "
+                        "dropped) - Sigurd 05.12 (BINDING): >=10 clips, all "
+                        "horizontal, filling the screen" % len(paths))
                 reel = footage_mod.build_reel(paths, reel_path)
                 footage_provider = "recipe (%d AI-chosen clips)" % len(paths)
                 segments, beat_sync = None, False
