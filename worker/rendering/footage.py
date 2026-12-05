@@ -1,4 +1,3 @@
-successfully downloaded text file (SHA: 33f71fbcf504c6df81bc972cb26586834c5e54d0)
 """Footage pipeline: Pexels clips -> normalized reel -> MP4 with audio.
 
 Binding requirement: videos are real moving footage, never still
