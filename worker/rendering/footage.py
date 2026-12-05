@@ -23,6 +23,8 @@ CUT_MIN_SECONDS = 5.0  # Sigurd 05.12 (BINDING): never less than 5 s
 CUT_MAX_SECONDS = 10.0  # Sigurd 05.12 (BINDING): never more than 10 s
 CUT_SNAP_SECONDS = 3.0
 MAX_TIMED_SEGMENTS = 200  # 05.12: ~5 s cuts need up to total/5 segments
+SCENIC_END_SECONDS = 15.0  # Sigurd 05.12: a longer scenic cut plays at the VERY END
+SCENIC_END_MAX_SECONDS = 20.0
 
 
 def _run(cmd):
@@ -304,7 +306,11 @@ def beat_segments(audio_path, target=CUT_TARGET_SECONDS, total=None):
                             max(CUT_MIN_SECONDS, seg)))
     # Sigurd 05.12 (BINDING): each cut stays within [5, 10] s — NO rescale
     # afterwards (render_footage_video loops the reel over the full audio,
-    # so the segments need not sum to `total`).
+    # so the segments need not sum to `total`). EXCEPTION: the LAST cut is
+    # a longer scenic one (15 s, max 20 s) — Sigurd 05.12.
+    if segments:
+        segments[-1] = min(SCENIC_END_MAX_SECONDS,
+                           max(CUT_MIN_SECONDS, SCENIC_END_SECONDS))
     return segments, snapped_any
 
 

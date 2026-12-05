@@ -1559,6 +1559,12 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                         "recipe: %d clips < 10 — Sigurd 05.12 (BINDING): "
                         "a video must have at least 10 clips"
                         % len(recipe["clips"]))
+                _scenic = [i for i, rc in enumerate(recipe["clips"])
+                           if rc.get("scenic_end")]
+                if any(i < len(recipe["clips"]) - 1 for i in _scenic):
+                    raise RuntimeError(
+                        "recipe: scenic_end only allowed on the LAST clip "
+                        "(Sigurd 05.12: longer scenic footage at the very end)")
                 paths = []
                 for i, rc in enumerate(recipe["clips"]):
                     try:
@@ -1583,8 +1589,14 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                         qc2 = footage_mod.qc_clip(raw)
                         if not qc2.get("ok"):
                             continue
-                        # Sigurd 05.12 (BINDING): every clip 5-10 s, ~5 s
-                        du = min(10.0, max(5.0, float(rc.get("duration") or 5.0)))
+                        # Sigurd 05.12 (BINDING): every clip 5-10 s, ~5 s —
+                        # EXCEPT the last clip when marked scenic_end:
+                        # a longer scenic cut plays at the very end
+                        du = float(rc.get("duration") or 5.0)
+                        if rc.get("scenic_end"):
+                            du = max(5.0, du)
+                        else:
+                            du = min(10.0, max(5.0, du))
                         start = float(rc.get("start") or 0.0)
                         cut = os.path.join(workdir, "cut_%03d.mp4" % i)
                         footage_mod.normalize_clip(
