@@ -307,7 +307,7 @@ FAMOUS_SONGS = [
     },
 ]
 
-# Bastille Day collection (Sigurd, 02.12.2026): the French anthem video
+# Bastille Day collection (Sigurd, 02.12.2026; France anthem moved to the normal daily flow 05.12.2026): the French anthem video
 # uses the FULL 1907 Pathé phono-cinéthéâtre film (Georges Mendel /
 # singer Jean Noté, Commons PD File:La Marseillaise (1907).webm) via the
 # Drive overrides "France - footage.mp4" + "France - audio.mp3" in the
@@ -322,7 +322,9 @@ FAMOUS_SONGS = [
 BASTILLE_DAY = "2027-07-14"
 
 ANTHEM_TARGET_DATES = {
-    "France": BASTILLE_DAY,
+    # France removed 05.12.2026 (Sigurd): treat France as a normal country in the
+    # anthem list — the anthem publishes in the daily GDP flow. Bastille Day
+    # 2027-07-14 remains only for the French patriotic SONGS below.
 }
 
 # PD / freely licensed recordings verified on Wikimedia Commons
@@ -877,7 +879,7 @@ def _anthem_queue_order(anthems, songs):
 def _queue_items(catalog):
     """Build (anthems, songs) queue items from the anthem catalog.
 
-    Anthems pick up ANTHEM_TARGET_DATES (France -> Bastille Day);
+    Anthems pick up ANTHEM_TARGET_DATES (empty since 05.12 — France is a normal anthem country; Bastille target lives on the song entries);
     songs are FAMOUS_SONGS + FRENCH_PATRIOTIC_SONGS, the latter with
     target_date set.
     """
