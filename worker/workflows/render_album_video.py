@@ -1,3 +1,4 @@
+successfully downloaded text file (SHA: 7ba9a75d543009853fc4bdd8056a2ddc084778da)
 """Album-video pipeline for Etesiai Echo.
 
 One workflow, four modes:
@@ -1048,6 +1049,8 @@ def _anthem_metadata(target, audio_info, wikipedia_url=None, clips=None, footage
             "anthem", "hymn", "instrumental", "flag",
             "%s national anthem" % country.lower(),
         ]
+    if recipe and recipe.get("title"):
+        title = str(recipe["title"])
     intro = " ".join(intro.split())
     wiki = wikipedia_url or (
         "https://en.wikipedia.org/wiki/" + target["title"].replace(" ", "_"))
@@ -1059,8 +1062,10 @@ def _anthem_metadata(target, audio_info, wikipedia_url=None, clips=None, footage
         music_credit,
         _footage_source_line(country, clips, footage_provider, recipe),
         "",
-        "Video by Etesiai Echo. Subscribe for national anthems and original music.",
     ]
+    if recipe and recipe.get("extra_description"):
+        lines += [str(x) for x in recipe["extra_description"]] + [""]
+    lines.append("Video by Etesiai Echo. Subscribe for national anthems and original music.")
     description = "\n".join(lines)
     while len(description.encode("utf-8")) > 4900 and clips:
         clips = clips[:-1]
@@ -1336,6 +1341,13 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
     except Exception:
         recipe = None
 
+    # Sigurd, 05.12.2026 (chat): recipe "audio_files" = SEVERAL audio
+    # tracks played AT THE SAME TIME (mixed in the audio stage below).
+    recipe_audio_files = []
+    if recipe and isinstance(recipe.get("audio_files"), list):
+        recipe_audio_files = [a for a in recipe["audio_files"]
+                              if isinstance(a, (str, dict))]
+
     # Target-dated items (Bastille Day collection) publish on their
     # target date, not on the next daily slot.
     if target.get("target_date") and publish_at:
@@ -1401,7 +1413,63 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                  if (f.get("name") or "").lower().startswith(aprefix)), None)
     except Exception:
         override_audio = None
-    if override_audio is not None and not test_seconds:
+    if (not test_seconds and len(recipe_audio_files) >= 2
+            and override_audio is None):
+        # Sigurd, 05.12.2026 (chat, BINDING e.g. for Russia): mix ALL
+        # listed tracks into one (ffmpeg amix, duration=longest) so they
+        # play at the same time. Entries: "File:..." (Commons, free
+        # license by construction) or {"drive": "<name prefix>"} matched
+        # against files in the Anthems folder.
+        import subprocess as _sp
+        mix_paths = []
+        mix_credits = []
+        for entry in recipe_audio_files:
+            if isinstance(entry, dict) and entry.get("drive"):
+                dpref = str(entry["drive"]).lower()
+                df = next((c for c in drive.list_children(anthems_id)
+                           if (c.get("name") or "").lower().startswith(dpref)),
+                          None)
+                if df is None:
+                    return {"skipped": True,
+                            "reason": "recipe audio_files: no file starting "
+                                      "with '%s' in Anthems" % dpref,
+                            "country": country_name, "key": target["key"]}
+                p = os.path.join(workdir, "mix_%02d%s" % (
+                    len(mix_paths), os.path.splitext(df["name"])[1]))
+                drive.download_file(df["id"], p, size_hint=df.get("size"))
+                mix_paths.append(p)
+                mix_credits.append("%s (Drive file in Anthems)" % df["name"])
+            else:
+                fname = entry if isinstance(entry, str) else str(
+                    entry.get("commons") or entry.get("file") or "")
+                ainfo = commons_client.get_audio_info(fname)
+                p = os.path.join(workdir, "mix_%02d%s" % (
+                    len(mix_paths), _ext_for_mime(ainfo.get("mime"))))
+                commons_client.download(ainfo["url"], p)
+                mix_paths.append(p)
+                mix_credits.append("%s — %s (%s)" % (
+                    fname, ainfo.get("artist") or "unknown",
+                    ainfo.get("license") or "unknown license"))
+        mixed = os.path.join(workdir, "anthem_audio_mixed.m4a")
+        cmd = ["ffmpeg", "-y"]
+        for p in mix_paths:
+            cmd += ["-i", p]
+        cmd += ["-filter_complex",
+                "amix=inputs=%d:duration=longest:dropout_transition=0"
+                % len(mix_paths),
+                "-c:a", "aac", "-b:a", "192k", mixed]
+        proc = _sp.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            return {"skipped": True,
+                    "reason": "audio mix failed: %s" % proc.stderr[-300:],
+                    "country": country_name, "key": target["key"]}
+        audio_dest = mixed
+        audio_source = "mixed %d tracks (recipe audio_files)" % len(mix_paths)
+        audio_info = {"artist": "; ".join(mix_credits),
+                      "license": "per-track credits in the render log",
+                      "mime": "audio/aac", "url": None,
+                      "duration_seconds": None}
+    elif override_audio is not None and not test_seconds:
         audio_info = {
             "artist": "archived PD recording (see render log)",
             "license": "Public domain",
@@ -1485,16 +1553,29 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                     progress({"stage": "recipe_footage",
                               "country": country_name})
                 import requests as _requests
+                _UA = {"User-Agent": "EE-Music-video-pipeline/1.1 "
+                                     "(managed workflow)"}
                 paths = []
                 for i, rc in enumerate(recipe["clips"]):
                     try:
                         raw = os.path.join(workdir, "rc_%03d.mp4" % i)
-                        r = _requests.get(str(rc.get("url") or ""),
-                                          timeout=180, stream=True)
-                        r.raise_for_status()
-                        with open(raw, "wb") as fh:
-                            for chunk in r.iter_content(1024 * 1024):
-                                fh.write(chunk)
+                        if rc.get("file"):
+                            # Sigurd 05.12: Commons also has videos — a
+                            # clip may name a Commons file
+                            # ("file": "File:..."), resolved and downloaded
+                            # via the Commons client (pipeline UA +
+                            # throttling retries).
+                            cinfo = commons_client.get_audio_info(
+                                str(rc["file"]))
+                            commons_client.download(cinfo["url"], raw)
+                        else:
+                            r = _requests.get(str(rc.get("url") or ""),
+                                              timeout=180, stream=True,
+                                              headers=_UA)
+                            r.raise_for_status()
+                            with open(raw, "wb") as fh:
+                                for chunk in r.iter_content(1024 * 1024):
+                                    fh.write(chunk)
                         qc2 = footage_mod.qc_clip(raw)
                         if not qc2.get("ok"):
                             continue
@@ -1505,7 +1586,7 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                             raw, cut, max_seconds=du, start=start)
                         paths.append(cut)
                         clips.append({
-                            "path": cut, "id": rc.get("id"),
+                            "path": cut, "id": rc.get("id") or rc.get("file"),
                             "user": rc.get("user") or "",
                             "duration": du, "start": start, "qc": qc2})
                     except Exception:
