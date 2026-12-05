@@ -2112,7 +2112,7 @@ async def youtube_retry_activity(job: dict) -> dict:
     return await asyncio.to_thread(_yt_retry_impl, job)
 
 
-@activity(start_to_close_timeout=timedelta(minutes=30), retry_policy_max_attempts=2)
+@activity(start_to_close_timeout=timedelta(hours=3), retry_policy_max_attempts=2)
 async def anthem_activity(root_folder_id: str, country: str = "", test_seconds: int = 0, publish_at: str = "", skip_keys: Optional[list] = None) -> dict:
     return await asyncio.to_thread(_anthem_impl, root_folder_id, country,
                                    test_seconds, progress=_hb,
