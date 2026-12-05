@@ -1,3 +1,4 @@
+successfully downloaded text file (SHA: 33f71fbcf504c6df81bc972cb26586834c5e54d0)
 """Footage pipeline: Pexels clips -> normalized reel -> MP4 with audio.
 
 Binding requirement: videos are real moving footage, never still
@@ -18,11 +19,11 @@ MIN_REEL_SECONDS = 60.0
 
 # Sigurd, 02.12.2026: clips should change about every 10 s, preferably
 # snapped to musical beats (onsets) so cuts land on the music.
-CUT_TARGET_SECONDS = 10.0
-CUT_MIN_SECONDS = 6.0
-CUT_MAX_SECONDS = 14.0
+CUT_TARGET_SECONDS = 5.0  # Sigurd 05.12 (BINDING): clips ~5 s
+CUT_MIN_SECONDS = 5.0  # Sigurd 05.12 (BINDING): never less than 5 s
+CUT_MAX_SECONDS = 10.0  # Sigurd 05.12 (BINDING): never more than 10 s
 CUT_SNAP_SECONDS = 3.0
-MAX_TIMED_SEGMENTS = 40
+MAX_TIMED_SEGMENTS = 200  # 05.12: ~5 s cuts need up to total/5 segments
 
 
 def _run(cmd):
@@ -265,9 +266,10 @@ def beat_segments(audio_path, target=CUT_TARGET_SECONDS, total=None):
 
     Lays a grid of n segments over `total` seconds, snaps every interior
     boundary to the nearest onset within +/- CUT_SNAP_SECONDS, clamps
-    each segment to [CUT_MIN_SECONDS, CUT_MAX_SECONDS] and rescales so
-    the segments sum to `total`. Falls back to a fixed grid when onset
-    detection yields nothing. Returns (segments, beat_snapped).
+    each segment to [CUT_MIN_SECONDS, CUT_MAX_SECONDS] (= [5, 10] s,
+    Sigurd 05.12 BINDING) with NO rescale afterwards, and lays at least
+    10 segments. Falls back to a fixed grid when onset detection yields
+    nothing. Returns (segments, beat_snapped).
     """
     from worker.rendering.video import probe_duration_seconds
     if total is None:
@@ -275,7 +277,8 @@ def beat_segments(audio_path, target=CUT_TARGET_SECONDS, total=None):
     total = float(total)
     if total <= 0:
         return [CUT_TARGET_SECONDS], False
-    n = max(1, min(MAX_TIMED_SEGMENTS, int(round(total / float(target)))))
+    # Sigurd 05.12 (BINDING): a video must have at least 10 clips
+    n = max(10, min(MAX_TIMED_SEGMENTS, int(round(total / float(target)))))
     try:
         onsets = _audio_onsets(audio_path)
     except Exception:
@@ -300,9 +303,9 @@ def beat_segments(audio_path, target=CUT_TARGET_SECONDS, total=None):
         seg = boundaries[i + 1] - boundaries[i]
         segments.append(min(CUT_MAX_SECONDS,
                             max(CUT_MIN_SECONDS, seg)))
-    ssum = sum(segments)
-    if ssum > 0:
-        segments = [s * total / ssum for s in segments]
+    # Sigurd 05.12 (BINDING): each cut stays within [5, 10] s — NO rescale
+    # afterwards (render_footage_video loops the reel over the full audio,
+    # so the segments need not sum to `total`).
     return segments, snapped_any
 
 
@@ -310,7 +313,8 @@ def build_reel_timed(clip_paths, reel_path, segments, seed=20261202):
     """Build a reel where the cut points follow `segments` (from
     beat_segments): one segment per cut, each taken at a random offset
     inside a (shuffled) source clip. Clips change ~every 10 s and the
-    cuts land on beats when beat_segments snapped them."""
+    cuts land on beats when beat_segments snapped them. Since 05.12 the
+    cuts are ~5 s (5-10 s), at least 10 per video (Sigurd, BINDING)."""
     import random
     from worker.rendering.video import _concat_list, probe_duration_seconds
 

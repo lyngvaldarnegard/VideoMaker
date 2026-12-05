@@ -1,3 +1,4 @@
+successfully downloaded text file (SHA: 370b316397f6168c17e9ff1c3977164855f13129)
 successfully downloaded text file (SHA: 7ba9a75d543009853fc4bdd8056a2ddc084778da)
 """Album-video pipeline for Etesiai Echo.
 
@@ -1555,6 +1556,11 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                 import requests as _requests
                 _UA = {"User-Agent": "EE-Music-video-pipeline/1.1 "
                                      "(managed workflow)"}
+                if len(recipe["clips"]) < 10:
+                    raise RuntimeError(
+                        "recipe: %d clips < 10 — Sigurd 05.12 (BINDING): "
+                        "a video must have at least 10 clips"
+                        % len(recipe["clips"]))
                 paths = []
                 for i, rc in enumerate(recipe["clips"]):
                     try:
@@ -1579,7 +1585,8 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                         qc2 = footage_mod.qc_clip(raw)
                         if not qc2.get("ok"):
                             continue
-                        du = float(rc.get("duration") or 10.0)
+                        # Sigurd 05.12 (BINDING): every clip 5-10 s, ~5 s
+                        du = min(10.0, max(5.0, float(rc.get("duration") or 5.0)))
                         start = float(rc.get("start") or 0.0)
                         cut = os.path.join(workdir, "cut_%03d.mp4" % i)
                         footage_mod.normalize_clip(
@@ -1637,8 +1644,9 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                 # fuzzy search alone put wrong-country clips in anthems.
                 # min_clips: the reel changes clip ~every 10 s, so a long
                 # anthem needs many clips, not a few long ones.
-                min_clips = min(30, max(
-                    8, int(math.ceil(float(audio_seconds) / 10.0))))
+                # Sigurd 05.12 (BINDING): min 10 clips per video
+                min_clips = min(40, max(
+                    10, int(math.ceil(float(audio_seconds) / 10.0))))
                 clips = footage_mod.collect_clips(
                     provider, queries,
                     os.path.join(workdir,
