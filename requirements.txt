@@ -2,6 +2,6 @@ mistralai-workflows==4.0.1
 pydantic>=2.0
 google-auth>=2.0
 requests>=2.31
-# otel 1.46.1+ (2026-12-04+) removed opentelemetry._logs._internal / sdk._logs.LoggingHandler, breaks mistralai-workflows at worker startup. 1.46.0 verified working (ai-music-video build 2026-12-05).
-opentelemetry-api<1.46.1
-opentelemetry-sdk<1.46.1
+# otel 1.46.0+ (2026-12-04) removed sdk._logs.LoggingHandler, breaks mistralai-workflows 4.0.1 at worker startup. 1.45.x verified working (ai-music-video build 2026-12-05).
+opentelemetry-api<1.46
+opentelemetry-sdk<1.46
