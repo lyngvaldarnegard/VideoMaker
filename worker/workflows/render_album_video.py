@@ -647,6 +647,23 @@ def _parse_iso(value):
         return None
 
 
+def _same_instant(a, b):
+    """True when two ISO timestamps are the same instant. YouTube returns
+    Zulu time (2026-12-18T11:00:00Z); slots are Europe/Oslo isoformat
+    (2026-12-18T12:00:00+01:00) — a string prefix compare fails on these
+    and wrongly failed the post-upload verify (07.12 duplicate uploads)."""
+    from datetime import timezone
+    da = _parse_iso(a.replace("Z", "+00:00")) if a else None
+    db = _parse_iso(b.replace("Z", "+00:00")) if b else None
+    if da is None or db is None:
+        return False
+    if da.tzinfo is None:
+        da = da.replace(tzinfo=timezone.utc)
+    if db.tzinfo is None:
+        db = db.replace(tzinfo=timezone.utc)
+    return da == db
+
+
 def _read_schedule(drive, anthems_id):
     sched, fid = _read_or_create(drive, anthems_id, SCHEDULE_FILE, None)
     return (sched or {"entries": []}), fid
@@ -1873,7 +1890,7 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                         log["yt_privacy"] = _v.get("privacy_status")
                         log["yt_publish_at"] = _v.get("publish_at")
                     if _v is None or (publish_at and _v and
-                                      not str(_v.get("publish_at") or "").startswith(publish_at[:16])):
+                                      not _same_instant(str(_v.get("publish_at") or ""), publish_at)):
                         log["youtube_error"] = "yt verify: video not found or publishAt mismatch"
                 except Exception as exc:
                     log["yt_verified"] = False
