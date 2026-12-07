@@ -1,24 +1,26 @@
 """YouTube uploader for the worker container.
 
-OAuth refresh token of the channel owner, via the YOUTUBE_* secrets.
-Resumable, chunked upload of the finished MP4. Quota failures raise
-QuotaExceeded so the caller can retry on a later run without failing
-the whole render (the Drive copy is already safe by then).
+OAuth refresh token of the channel owner. Primary source: the workspace
+secrets YOUTUBE_CLIENT_ID / YOUTUBE_CLIENT_SECRET / YOUTUBE_REFRESH_TOKEN.
 
-Playlists (Sigurd, 01.12.2026): every anthem/song video is added to
-a per-country playlist. Playlist management needs the
-youtube.force-ssl scope; the upload path stays on youtube.upload
-alone, so a token without the playlist scope still uploads fine and
-only the playlist add is reported as failed (re-consent fixes it).
+Sigurd, 07.12.2026 (reschedule): the workspace secret may still hold the
+OLD 01.12 token (youtube.upload scope only), which gets invalid_scope on
+videos.update / channels.list. The fasit is «EE Music — credentials» in
+Drive (02.12.2026 re-consent, full youtube scope). _load_youtube_env_from_drive()
+loads client_id / client_secret_2 / the 02.12 refresh token from that doc
+(SA-readable) and overrides the env vars, so reschedule works without
+touching Studio secrets. Falls back to env vars if the doc is unreadable.
 
-Reschedule (Sigurd, 07.12.2026): reading video status and changing
-publishAt (videos.list / videos.update part=status) only needs the
-plain "youtube" scope, NOT youtube.force-ssl — those calls go through
-_full_call so a token consented with the full youtube scope (02.12)
-works without the playlist scope.
+Playlists (Sigurd, 01.12.2026): playlist management needs the
+youtube.force-ssl scope; the upload path stays on youtube.upload alone.
+
+Reschedule calls (videos.list / videos.update part=status) use the plain
+"youtube" scope via _full_call, NOT force-ssl.
 """
 import json
 import os
+import re
+import tempfile
 import time
 
 from google.oauth2.credentials import Credentials
@@ -27,6 +29,8 @@ from google.auth.transport.requests import AuthorizedSession
 YT_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
 YT_FULL_SCOPE = "https://www.googleapis.com/auth/youtube"
 PLAYLIST_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
+# «EE Music — credentials» in Drive (fasit per Sigurds creds-regel).
+CREDS_DOC_ID = "1_zh4bvnkahM2tWEOKl5pSABG8CGeO7fcyEpW_Xk0AaI"
 UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
 PLAYLISTS_URL = "https://www.googleapis.com/youtube/v3/playlists"
 PLAYLIST_ITEMS_URL = "https://www.googleapis.com/youtube/v3/playlistItems"
@@ -44,6 +48,62 @@ class YouTubeError(RuntimeError):
 
 class PlaylistScopeMissing(RuntimeError):
     pass
+
+
+def _load_youtube_env_from_drive():
+    """Override YOUTUBE_* env vars from «EE Music — credentials» in Drive.
+
+    Returns True when the 02.12 full-youtube-scope set was loaded. Never
+    raises; on any failure the env vars are left untouched.
+    """
+    try:
+        from worker.integrations.drive_client import DriveClient, API
+
+        drive = DriveClient()
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".txt")
+        tmp.close()
+        try:
+            drive.download_file(CREDS_DOC_ID, tmp.name)
+            with open(tmp.name, "r", encoding="utf-8", errors="replace") as f:
+                doc = f.read()
+        except Exception:
+            # Google Docs need the export endpoint, not alt=media
+            r = drive.session.get(
+                "%s/files/%s/export" % (API, CREDS_DOC_ID),
+                params={"mediaType": "text/plain"}, timeout=120,
+            )
+            r.raise_for_status()
+            doc = r.text
+    except Exception:
+        return False
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except Exception:
+            pass
+    m_id = re.search(r"(13035602047-[A-Za-z0-9_-]+)", doc)
+    secret = None
+    lines = doc.splitlines()
+    for i, ln in enumerate(lines):
+        if "client_secret_2" in ln and "USE THIS ONE" in ln:
+            for j in range(i + 1, min(i + 4, len(lines))):
+                m2 = re.search(r"(GOCSPX-[A-Za-z0-9_-]+)", lines[j])
+                if m2:
+                    secret = m2.group(1)
+                    break
+            break
+    token = None
+    idx = doc.find("YouTube refresh token (UPDATED 02.12.2026")
+    if idx >= 0:
+        m3 = re.search(r"(1//[A-Za-z0-9_-]+)", doc[idx:])
+        if m3:
+            token = m3.group(1)
+    if not (m_id and secret and token):
+        return False
+    os.environ["YOUTUBE_CLIENT_ID"] = m_id.group(1)
+    os.environ["YOUTUBE_CLIENT_SECRET"] = secret
+    os.environ["YOUTUBE_REFRESH_TOKEN"] = token
+    return True
 
 
 def credentials_available() -> bool:
@@ -71,6 +131,7 @@ def _creds(scopes):
 
 class YouTubeUploader:
     def __init__(self):
+        _load_youtube_env_from_drive()
         self.session = _creds([YT_SCOPE])
         self._playlist_session = None
         self._full_sess = None
@@ -85,8 +146,6 @@ class YouTubeUploader:
             "selfDeclaredMadeForKids": False,
         }
         if publish_at:
-            # scheduled publishing: private now, YouTube publishes at the
-            # given ISO 8601 moment (Sigurd, 01.12: 7-day buffer mode)
             status["privacyStatus"] = "private"
             status["publishAt"] = publish_at
         metadata = {
@@ -189,10 +248,9 @@ class YouTubeUploader:
     def list_scheduled_videos(self):
         """List this channel's uploads with privacy + publishAt.
 
-        Sigurd, 02.12.2026: YouTube itself is the source of truth for
-        which 12:00 Oslo slots are taken, not SCHEDULE.json. Uses the
-        plain youtube scope (channels.list(mine) -> uploads playlist ->
-        playlistItems -> videos.list(part=status,snippet)).
+        YouTube itself is the source of truth for which 12:00 Oslo slots
+        are taken. Plain youtube scope: channels.list(mine) -> uploads
+        playlist -> playlistItems -> videos.list(part=status,snippet).
         Returns [{video_id, title, privacy_status, publish_at}].
         """
         base = "https://www.googleapis.com/youtube/v3"
@@ -330,12 +388,8 @@ class YouTubeUploader:
     # ----------------------------------------------------------- thumbnails
 
     def set_thumbnail(self, video_id, image_path):
-        """Set a custom thumbnail (Sigurd, 01.12.2026: images are wanted
-        as thumbnails). Same youtube.force-ssl scope as playlists, so
-        the same re-consent covers both. The channel must also be
-        allowed custom thumbnails; failures stay best-effort and are
-        logged by the caller.
-        """
+        """Set a custom thumbnail. Same youtube.force-ssl scope as
+        playlists. Best-effort; failures are logged by the caller."""
         from google.auth.exceptions import RefreshError
 
         size = os.path.getsize(image_path)
