@@ -10,6 +10,12 @@ a per-country playlist. Playlist management needs the
 youtube.force-ssl scope; the upload path stays on youtube.upload
 alone, so a token without the playlist scope still uploads fine and
 only the playlist add is reported as failed (re-consent fixes it).
+
+Reschedule (Sigurd, 07.12.2026): reading video status and changing
+publishAt (videos.list / videos.update part=status) only needs the
+plain "youtube" scope, NOT youtube.force-ssl — those calls go through
+_full_call so a token consented with the full youtube scope (02.12)
+works without the playlist scope.
 """
 import json
 import os
@@ -19,6 +25,7 @@ from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import AuthorizedSession
 
 YT_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
+YT_FULL_SCOPE = "https://www.googleapis.com/auth/youtube"
 PLAYLIST_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
 UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
 PLAYLISTS_URL = "https://www.googleapis.com/youtube/v3/playlists"
@@ -66,6 +73,7 @@ class YouTubeUploader:
     def __init__(self):
         self.session = _creds([YT_SCOPE])
         self._playlist_session = None
+        self._full_sess = None
 
     # ------------------------------------------------------------- uploads
 
@@ -155,19 +163,41 @@ class YouTubeUploader:
             self._playlist_session = _creds([PLAYLIST_SCOPE])
         return self._playlist_session
 
+    # --------------------------------------- youtube-scope (non-force-ssl)
+
+    def _full_call(self, method, url, **kwargs):
+        """videos.list / videos.update / channels.list with the plain
+        "youtube" scope (granted 02.12). No force-ssl needed."""
+        from google.auth.exceptions import RefreshError
+
+        if self._full_sess is None:
+            self._full_sess = _creds([YT_FULL_SCOPE])
+        try:
+            r = self._full_sess.request(method, url, **kwargs)
+        except RefreshError as exc:
+            raise YouTubeError(
+                "youtube-scope call failed, the refresh token must be "
+                "re-consented with the youtube scope (%s)" % exc
+            )
+        if r.status_code in (200, 201):
+            return r.json()
+        raise YouTubeError(
+            "youtube call failed: %s %s" % (r.status_code, r.text[:400])
+        )
+
     # ------------------------------------------------- scheduled listing
     def list_scheduled_videos(self):
         """List this channel's uploads with privacy + publishAt.
 
         Sigurd, 02.12.2026: YouTube itself is the source of truth for
         which 12:00 Oslo slots are taken, not SCHEDULE.json. Uses the
-        force-ssl playlist session: channels.list(mine) -> uploads
-        playlist -> playlistItems -> videos.list(part=status,snippet).
+        plain youtube scope (channels.list(mine) -> uploads playlist ->
+        playlistItems -> videos.list(part=status,snippet)).
         Returns [{video_id, title, privacy_status, publish_at}].
         """
         base = "https://www.googleapis.com/youtube/v3"
-        ch = self._pl_call("GET", base + "/channels",
-                           params={"part": "contentDetails", "mine": "true"})
+        ch = self._full_call("GET", base + "/channels",
+                             params={"part": "contentDetails", "mine": "true"})
         uploads = None
         for item in ch.get("items", []):
             uploads = ((item.get("contentDetails") or {})
@@ -181,7 +211,7 @@ class YouTubeUploader:
                       "maxResults": 50}
             if page:
                 params["pageToken"] = page
-            pl = self._pl_call("GET", base + "/playlistItems", params=params)
+            pl = self._full_call("GET", base + "/playlistItems", params=params)
             for it in pl.get("items", []):
                 vid = (it.get("contentDetails") or {}).get("videoId")
                 if vid:
@@ -192,9 +222,9 @@ class YouTubeUploader:
         out = []
         for i in range(0, len(ids), 50):
             chunk = ",".join(ids[i:i + 50])
-            vids = self._pl_call("GET", base + "/videos",
-                                 params={"part": "status,snippet", "id": chunk,
-                                         "maxResults": 50})
+            vids = self._full_call("GET", base + "/videos",
+                                   params={"part": "status,snippet", "id": chunk,
+                                           "maxResults": 50})
             for v in vids.get("items", []):
                 st = v.get("status") or {}
                 out.append({
@@ -209,10 +239,11 @@ class YouTubeUploader:
         """Set or change publishAt on an existing private video.
 
         Sigurd, 07.12.2026 (reschedule mode): videos.update part=status
-        through the force-ssl session. publish_at is ISO 8601 UTC ("Z").
+        through the plain youtube scope (no force-ssl needed).
+        publish_at is ISO 8601 UTC ("Z").
         """
         base = "https://www.googleapis.com/youtube/v3"
-        return self._pl_call(
+        return self._full_call(
             "PUT", base + "/videos",
             params={"part": "status"},
             json={"id": video_id,
