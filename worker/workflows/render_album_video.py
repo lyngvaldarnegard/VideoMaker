@@ -29,6 +29,7 @@ that touches the outside world (requests, google, subprocess, file
 I/O) happens INSIDE the activity implementations, never at module top.
 """
 import asyncio
+import os
 from datetime import timedelta
 from typing import Optional
 
@@ -2093,6 +2094,44 @@ async def scan_activity(root_folder_id: str) -> dict:
     return await asyncio.to_thread(_scan_impl, root_folder_id)
 
 
+SCAN_LOCK_FILE = "SCAN_LOCK.json"
+SCAN_LOCK_TTL = timedelta(minutes=150)
+
+
+@activity(start_to_close_timeout=timedelta(minutes=5), retry_policy_max_attempts=1)
+async def scan_lock_activity(root_folder_id: str) -> dict:
+    """07.12.2026: single-render lock. acquired=False when another scan
+    holds a fresh lock; stale locks expire after SCAN_LOCK_TTL."""
+    import datetime as _dt
+    from worker.integrations import drive_client
+    drive = drive_client.DriveWriter()
+    anthems_id = _ensure_child_folder(drive, root_folder_id, ANTHEM_FOLDER_NAME)
+    lock, fid = _read_or_create(drive, anthems_id, SCAN_LOCK_FILE, {})
+    now = _dt.datetime.now(_dt.timezone.utc)
+    held = lock.get("held_at")
+    if held:
+        try:
+            t = _dt.datetime.fromisoformat(str(held).replace("Z", "+00:00"))
+            if now - t < SCAN_LOCK_TTL:
+                return {"acquired": False, "held_at": held}
+        except Exception:
+            pass
+    lock = {"held_at": now.isoformat(), "pid": os.getpid()}
+    _write_json(drive, anthems_id, SCAN_LOCK_FILE, lock, fid)
+    return {"acquired": True, "held_at": lock["held_at"]}
+
+
+@activity(start_to_close_timeout=timedelta(minutes=5), retry_policy_max_attempts=1)
+async def scan_unlock_activity(root_folder_id: str) -> dict:
+    from worker.integrations import drive_client
+    drive = drive_client.DriveWriter()
+    anthems_id = _ensure_child_folder(drive, root_folder_id, ANTHEM_FOLDER_NAME)
+    lock, fid = _read_or_create(drive, anthems_id, SCAN_LOCK_FILE, {})
+    lock["held_at"] = None
+    _write_json(drive, anthems_id, SCAN_LOCK_FILE, lock, fid)
+    return {"released": True}
+
+
 @activity(start_to_close_timeout=timedelta(hours=4), retry_policy_max_attempts=2)
 async def render_album_activity(album_folder_id: str, test_seconds: int = 0) -> dict:
     def impl():
@@ -2409,36 +2448,45 @@ class RenderAlbumVideo:
         # kills the refill. Per-item failures (key present) advance to
         # the next queue item; systemic failures (no key: credentials,
         # footage, rate-limit) stop after 3 consecutive skips.
+        # 07.12.2026 fix: never let two scans render at once — parallel
+        # ffmpeg 1080p encodes OOM the container (rc=-9 SIGKILL mid-encode,
+        # seen 07.12 11:29/11:30 when two scans overlapped). Drive lock.
+        lock = await scan_lock_activity(params.root_folder_id)
         refill = []
         skip_keys = []
         failures = 0
         successes = 0
-        while successes < MAX_SCHEDULED_RENDERS_PER_RUN and failures < 3:
-            status = await buffer_status_activity(params.root_folder_id)
-            results["buffer"] = {
-                "scheduled_future": status["scheduled_future"],
-                "missing": status["missing"],
-                "target_days": status["target_days"],
-            }
-            if status["missing"] <= 0 or not status["next_slot"]:
-                break
-            res = await anthem_activity(
-                params.root_folder_id, "", 0, status["next_slot"],
-                skip_keys=skip_keys or None,
-            )
-            refill.append(res)
-            if res.get("skipped"):
-                failures += 1
-                if res.get("key"):
-                    skip_keys.append(res["key"])
-                continue
-            failures = 0
-            successes += 1
-            # stop the refill when YouTube throttles us (daily quota or
-            # the unverified-account upload limit); the next scan retries
-            yerr = str(res.get("youtube_error") or "").lower()
-            if "quota" in yerr or "uploadlimit" in yerr:
-                break
+        if not lock.get("acquired"):
+            results["scan_lock"] = "held by another scan; refill skipped"
+        else:
+            while successes < MAX_SCHEDULED_RENDERS_PER_RUN and failures < 3:
+                status = await buffer_status_activity(params.root_folder_id)
+                results["buffer"] = {
+                    "scheduled_future": status["scheduled_future"],
+                    "missing": status["missing"],
+                    "target_days": status["target_days"],
+                }
+                if status["missing"] <= 0 or not status["next_slot"]:
+                    break
+                res = await anthem_activity(
+                    params.root_folder_id, "", 0, status["next_slot"],
+                    skip_keys=skip_keys or None,
+                )
+                refill.append(res)
+                if res.get("skipped"):
+                    failures += 1
+                    if res.get("key"):
+                        skip_keys.append(res["key"])
+                    continue
+                failures = 0
+                successes += 1
+                # stop the refill when YouTube throttles us (daily quota or
+                # the unverified-account upload limit); the next scan retries
+                yerr = str(res.get("youtube_error") or "").lower()
+                if "quota" in yerr or "uploadlimit" in yerr:
+                    break
+            await scan_unlock_activity(params.root_folder_id)
         results["scheduled_refill"] = refill
         return results
+
 

@@ -102,14 +102,16 @@ def _debug_scopes(source):
             pass
         if not at:
             print("yt_creds source=%s refresh_failed=%s" % (source, r.text[:200]))
-            return
+            return ""
         ti = requests.get(
             "https://oauth2.googleapis.com/tokeninfo",
             params={"access_token": at}, timeout=30,
         ).json()
         print("yt_creds source=%s granted_scopes=%s" % (source, ti.get("scope")))
+        return ti.get("scope") or ""
     except Exception as exc:
         print("yt_creds source=%s tokeninfo_error=%r" % (source, exc))
+        return ""
 
 
 def _load_youtube_env_from_drive():
@@ -187,7 +189,16 @@ def _creds(scopes):
 class YouTubeUploader:
     def __init__(self):
         _load_youtube_env_from_drive()
-        self.session = _creds([YT_SCOPE])
+        # 07.12.2026 fix: the 02.12 Drive OAuth set holds the FULL "youtube"
+        # scope; refreshing it with only youtube.upload fails invalid_scope
+        # (Google does not narrow scopes on refresh) — that broke every
+        # upload since the resched token swap. Use the full scope for the
+        # upload session when granted, else youtube.upload.
+        granted = _debug_scopes("upload-session") or ""
+        if "https://www.googleapis.com/auth/youtube" in granted.split():
+            self.session = _creds([YT_FULL_SCOPE])
+        else:
+            self.session = _creds([YT_SCOPE])
         self._playlist_session = None
         self._full_sess = None
 
@@ -516,3 +527,4 @@ def describe_thumbnail_error(exc) -> str:
     if isinstance(exc, PlaylistScopeMissing):
         return "thumbnail scope missing: %s" % exc
     return "error: %s" % exc
+
