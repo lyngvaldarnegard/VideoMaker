@@ -16,7 +16,7 @@ import time
 import requests
 
 API = "https://commons.wikimedia.org/w/api.php"
-UA = {"User-Agent": "EE-Music-video-pipeline/1.1 (managed workflow)"}
+UA = {"User-Agent": "EE-Music-video-pipeline/1.2 (contact: lyngvaldarnegard@gmail.com)"}
 
 MAX_ATTEMPTS = 6
 RETRY_STATUS = {403, 429, 500, 502, 503, 504}
