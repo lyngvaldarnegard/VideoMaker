@@ -542,7 +542,7 @@ FAMOUS_SONGS_EXTRA = [
 
 
 class RenderParams(BaseModel):
-    mode: str = "scan"              # selftest | scan | render_album | anthem | review_upload
+    mode: str = "scan"              # selftest | scan | render_album | anthem | review_upload | reschedule
     root_folder_id: str = ""        # AI Music root, for scan and anthem
     album_folder_id: str = ""       # explicit album, for render_album
     country: str = ""               # explicit country or song, for anthem ("" = next in queue)
@@ -2140,6 +2140,63 @@ async def buffer_status_activity(root_folder_id: str) -> dict:
     return await asyncio.to_thread(_buffer_status_impl, root_folder_id)
 
 
+def _reschedule_impl(root_folder_id):
+    """Sigurd, 07.12.2026: apply each scheduled entry's target_publish_at
+    to the live YouTube video (videos.update part=status), then re-sync
+    SCHEDULE.json (publish_at := live). YouTube stays source of truth.
+    """
+    from datetime import timezone
+    from worker.integrations import drive_client
+    from worker.integrations import youtube_client
+    drive = drive_client.DriveWriter()
+    anthems_id = _ensure_child_folder(drive, root_folder_id, ANTHEM_FOLDER_NAME)
+    sched, fid = _read_schedule(drive, anthems_id)
+    if not youtube_client.credentials_available():
+        return {"error": "no youtube creds"}
+    up = youtube_client.YouTubeUploader()
+    live = {v.get("video_id"): v for v in up.list_scheduled_videos()}
+    changes = []
+    for e in sched.get("entries") or []:
+        vid = e.get("youtube_video_id")
+        if not vid or e.get("status") != "scheduled":
+            continue
+        target = e.get("target_publish_at") or e.get("publish_at")
+        if not target:
+            continue
+        dt = _parse_iso(target)
+        if dt is None:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        target_z = dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        live_pa = (live.get(vid) or {}).get("publish_at")
+        if live_pa == target_z:
+            changes.append({"key": e.get("key"), "video_id": vid,
+                            "publish_at": target_z, "result": "already_ok"})
+            continue
+        try:
+            up.set_publish_at(vid, target_z)
+            changes.append({"key": e.get("key"), "video_id": vid,
+                            "from": live_pa, "to": target_z, "result": "updated"})
+            e["publish_at"] = target_z
+        except Exception as exc:
+            changes.append({"key": e.get("key"), "video_id": vid,
+                            "from": live_pa, "to": target_z,
+                            "result": "error", "error": str(exc)[:300]})
+    _write_json(drive, anthems_id, SCHEDULE_FILE, sched, fid)
+    verify = [{"video_id": v.get("video_id"),
+               "publish_at": v.get("publish_at"),
+               "privacy_status": v.get("privacy_status")}
+              for v in up.list_scheduled_videos()]
+    return {"changes": changes, "verify": verify}
+
+
+@activity(start_to_close_timeout=timedelta(minutes=10), retry_policy_max_attempts=2)
+async def reschedule_activity(root_folder_id: str) -> dict:
+    return await asyncio.to_thread(_reschedule_impl, root_folder_id)
+
+
+
 @activity(start_to_close_timeout=timedelta(minutes=30), retry_policy_max_attempts=2)
 async def review_upload_activity(root_folder_id: str) -> dict:
     return await asyncio.to_thread(_review_upload_impl, root_folder_id)
@@ -2306,6 +2363,9 @@ class RenderAlbumVideo:
 
         if params.mode == "review_upload":
             return await review_upload_activity(params.root_folder_id)
+
+        if params.mode == "reschedule":
+            return await reschedule_activity(params.root_folder_id)
 
         # scan (Sigurd, 02.12: publish reviewed items first, then refill)
         review_res = await review_upload_activity(params.root_folder_id)

@@ -205,6 +205,21 @@ class YouTubeUploader:
                 })
         return out
 
+    def set_publish_at(self, video_id, publish_at):
+        """Set or change publishAt on an existing private video.
+
+        Sigurd, 07.12.2026 (reschedule mode): videos.update part=status
+        through the force-ssl session. publish_at is ISO 8601 UTC ("Z").
+        """
+        base = "https://www.googleapis.com/youtube/v3"
+        return self._pl_call(
+            "PUT", base + "/videos",
+            params={"part": "status"},
+            json={"id": video_id,
+                  "status": {"privacyStatus": "private",
+                             "publishAt": publish_at}},
+        )
+
     def _pl_call(self, method, url, **kwargs):
         from google.auth.exceptions import RefreshError
 
