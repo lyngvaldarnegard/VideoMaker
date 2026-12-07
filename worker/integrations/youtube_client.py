@@ -3,17 +3,18 @@
 OAuth refresh token of the channel owner. Primary source: the workspace
 secrets YOUTUBE_CLIENT_ID / YOUTUBE_CLIENT_SECRET / YOUTUBE_REFRESH_TOKEN.
 
-Sigurd, 07.12.2026 (reschedule): the workspace secret may still hold the
-OLD 01.12 token (youtube.upload scope only), which gets invalid_scope on
-videos.update / channels.list. The fasit is «EE Music — credentials» in
-Drive (02.12.2026 re-consent, full youtube scope). _load_youtube_env_from_drive()
-loads client_id / client_secret_2 / the 02.12 refresh token from that doc
-(SA-readable) and overrides the env vars, so reschedule works without
-touching Studio secrets. Falls back to env vars if the doc is unreadable.
+Sigurd, 07.12.2026 (reschedule, EGEN app = deployment ai-music-resched):
+the workspace secret may still hold the OLD 01.12 token (youtube.upload
+scope only), which gets invalid_scope on videos.update / channels.list.
+The fasit is the 02.12.2026 re-consent (full youtube scope), stored in
+Drive as yt_oauth_ee_2026-12-02.json in the AI Music root (SA-shared),
+copied from «EE Music — credentials». _load_youtube_env_from_drive()
+loads client_id / client_secret / refresh_token from there (fallback:
+parse «EE Music — credentials» directly) and overrides the env vars.
+Falls back to env vars if neither is readable. Granted scopes are
+logged once via tokeninfo (never the token itself).
 
-Playlists (Sigurd, 01.12.2026): playlist management needs the
-youtube.force-ssl scope; the upload path stays on youtube.upload alone.
-
+Playlists need youtube.force-ssl; uploads stay on youtube.upload.
 Reschedule calls (videos.list / videos.update part=status) use the plain
 "youtube" scope via _full_call, NOT force-ssl.
 """
@@ -29,6 +30,8 @@ from google.auth.transport.requests import AuthorizedSession
 YT_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
 YT_FULL_SCOPE = "https://www.googleapis.com/auth/youtube"
 PLAYLIST_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
+# SA-shared OAuth set (02.12 full-youtube-scope re-consent) in AI Music root.
+YT_OAUTH_FILE_ID = "1h7QPmpusQy3G78eRcHwP_L832nSES_Tj"
 # «EE Music — credentials» in Drive (fasit per Sigurds creds-regel).
 CREDS_DOC_ID = "1_zh4bvnkahM2tWEOKl5pSABG8CGeO7fcyEpW_Xk0AaI"
 UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
@@ -50,60 +53,112 @@ class PlaylistScopeMissing(RuntimeError):
     pass
 
 
-def _load_youtube_env_from_drive():
-    """Override YOUTUBE_* env vars from «EE Music — credentials» in Drive.
+def _drive_text(file_id):
+    from worker.integrations.drive_client import DriveClient, API
 
-    Returns True when the 02.12 full-youtube-scope set was loaded. Never
-    raises; on any failure the env vars are left untouched.
-    """
+    drive = DriveClient()
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".txt")
+    tmp.close()
     try:
-        from worker.integrations.drive_client import DriveClient, API
-
-        drive = DriveClient()
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".txt")
-        tmp.close()
         try:
-            drive.download_file(CREDS_DOC_ID, tmp.name)
+            drive.download_file(file_id, tmp.name)
             with open(tmp.name, "r", encoding="utf-8", errors="replace") as f:
-                doc = f.read()
+                return f.read()
         except Exception:
             # Google Docs need the export endpoint, not alt=media
             r = drive.session.get(
-                "%s/files/%s/export" % (API, CREDS_DOC_ID),
+                "%s/files/%s/export" % (API, file_id),
                 params={"mediaType": "text/plain"}, timeout=120,
             )
             r.raise_for_status()
-            doc = r.text
-    except Exception:
-        return False
+            return r.text
     finally:
         try:
             os.unlink(tmp.name)
         except Exception:
             pass
-    m_id = re.search(r"(13035602047-[A-Za-z0-9_-]+)", doc)
-    secret = None
-    lines = doc.splitlines()
-    for i, ln in enumerate(lines):
-        if "client_secret_2" in ln and "USE THIS ONE" in ln:
-            for j in range(i + 1, min(i + 4, len(lines))):
-                m2 = re.search(r"(GOCSPX-[A-Za-z0-9_-]+)", lines[j])
-                if m2:
-                    secret = m2.group(1)
-                    break
-            break
-    token = None
-    idx = doc.find("YouTube refresh token (UPDATED 02.12.2026")
-    if idx >= 0:
-        m3 = re.search(r"(1//[A-Za-z0-9_-]+)", doc[idx:])
-        if m3:
-            token = m3.group(1)
-    if not (m_id and secret and token):
-        return False
-    os.environ["YOUTUBE_CLIENT_ID"] = m_id.group(1)
-    os.environ["YOUTUBE_CLIENT_SECRET"] = secret
-    os.environ["YOUTUBE_REFRESH_TOKEN"] = token
-    return True
+
+
+def _debug_scopes(source):
+    """Log the granted scopes of the current refresh token (never the
+    token itself) so scope problems are diagnosable from runtime logs."""
+    try:
+        import requests
+
+        r = requests.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "client_id": os.environ["YOUTUBE_CLIENT_ID"].strip(),
+                "client_secret": os.environ["YOUTUBE_CLIENT_SECRET"].strip(),
+                "refresh_token": os.environ["YOUTUBE_REFRESH_TOKEN"].strip(),
+                "grant_type": "refresh_token",
+            },
+            timeout=30,
+        )
+        at = None
+        try:
+            at = r.json().get("access_token")
+        except Exception:
+            pass
+        if not at:
+            print("yt_creds source=%s refresh_failed=%s" % (source, r.text[:200]))
+            return
+        ti = requests.get(
+            "https://oauth2.googleapis.com/tokeninfo",
+            params={"access_token": at}, timeout=30,
+        ).json()
+        print("yt_creds source=%s granted_scopes=%s" % (source, ti.get("scope")))
+    except Exception as exc:
+        print("yt_creds source=%s tokeninfo_error=%r" % (source, exc))
+
+
+def _load_youtube_env_from_drive():
+    """Override YOUTUBE_* env vars from Drive (02.12 full-youtube set).
+
+    Returns True when a Drive source was loaded. Never raises."""
+    # 1) dedicated SA-shared OAuth file in the AI Music root
+    try:
+        data = json.loads(_drive_text(YT_OAUTH_FILE_ID))
+        cid = (data.get("client_id") or "").strip()
+        csec = (data.get("client_secret") or "").strip()
+        tok = (data.get("refresh_token") or "").strip()
+        if cid and csec and tok:
+            os.environ["YOUTUBE_CLIENT_ID"] = cid
+            os.environ["YOUTUBE_CLIENT_SECRET"] = csec
+            os.environ["YOUTUBE_REFRESH_TOKEN"] = tok
+            _debug_scopes("yt_oauth_ee_2026-12-02.json")
+            return True
+    except Exception:
+        pass
+    # 2) parse «EE Music — credentials» (02.12 section) directly
+    try:
+        doc = _drive_text(CREDS_DOC_ID)
+        m_id = re.search(r"(13035602047-[A-Za-z0-9_-]+)", doc)
+        secret = None
+        lines = doc.splitlines()
+        for i, ln in enumerate(lines):
+            if "client_secret_2" in ln and "USE THIS ONE" in ln:
+                for j in range(i + 1, min(i + 4, len(lines))):
+                    m2 = re.search(r"(GOCSPX-[A-Za-z0-9_-]+)", lines[j])
+                    if m2:
+                        secret = m2.group(1)
+                        break
+                break
+        token = None
+        idx = doc.find("YouTube refresh token (UPDATED 02.12.2026")
+        if idx >= 0:
+            m3 = re.search(r"(1//[A-Za-z0-9_-]+)", doc[idx:])
+            if m3:
+                token = m3.group(1)
+        if m_id and secret and token:
+            os.environ["YOUTUBE_CLIENT_ID"] = m_id.group(1)
+            os.environ["YOUTUBE_CLIENT_SECRET"] = secret
+            os.environ["YOUTUBE_REFRESH_TOKEN"] = token
+            _debug_scopes("EE Music — credentials 02.12")
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def credentials_available() -> bool:
