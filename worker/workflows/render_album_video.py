@@ -1337,6 +1337,17 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
         drive, anthems_id, ANTHEM_QUEUE_FILE, {})
     done = queue.get("done", {})
 
+    # 08.12.2026 dedupe fix (8x Indonesia duplicate uploads): a key that
+    # already has an entry with a youtube_video_id in SCHEDULE.json is
+    # never re-rendered or re-uploaded, even if a previous done-marking
+    # failed (e.g. after a yt-verify quota error).
+    try:
+        _sched0, _sfid0 = _read_schedule(drive, anthems_id)
+        _scheduled_keys = {e.get("key") for e in (_sched0.get("entries") or [])
+                           if e.get("youtube_video_id")}
+    except Exception:
+        _scheduled_keys = set()
+
     catalog = _load_anthem_catalog(drive, anthems_id)
     anthems, songs = _queue_items(catalog)
     target = None
@@ -1355,7 +1366,8 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
         order = _anthem_queue_order(anthems, songs)
         skip = set(skip_keys or [])
         for item in order:
-            if item["key"] in done or item["key"] in skip:
+            if (item["key"] in done or item["key"] in skip
+                    or item["key"] in _scheduled_keys):
                 continue
             if _qc_blocked(queue, item["key"]):
                 continue  # AI QC rejected this item repeatedly; blocked
@@ -1366,6 +1378,10 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
         if target is None:
             return {"skipped": True, "reason": "all queue items rendered"}
 
+    if target["key"] in _scheduled_keys:
+        return {"skipped": True,
+                "reason": "key '%s' already has a YouTube entry in SCHEDULE.json - not re-rendered/re-uploaded (dedupe fix 08.12.2026)" % target["key"],
+                "key": target["key"]}
     country_name = target["country"]
 
     # Sigurd, 02.12.2026 - AI-PREPARED RECIPES: when the automation's AI
@@ -1851,7 +1867,21 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
         mp4_name = "National Anthem of %s.mp4" % country_name
     if progress:
         progress({"stage": "upload_drive", "country": country_name})
-    up = drive.upload_resumable(anthems_id, mp4_name, out_path, "video/mp4")
+    # 08.12.2026 fix: reuse an existing identical mp4 instead of piling up
+    # duplicate copies in the Anthems folder (13x Indonesia copies happened).
+    _mp4_size = str(os.path.getsize(out_path))
+    _existing = None
+    try:
+        _existing = next((f for f in drive.list_children(anthems_id)
+                          if (f.get("name") or "") == mp4_name
+                          and str(f.get("size") or "") == _mp4_size), None)
+    except Exception:
+        _existing = None
+    if _existing is not None:
+        up = {"id": _existing["id"], "name": mp4_name, "reused": True}
+        log["drive_file_reused"] = True
+    else:
+        up = drive.upload_resumable(anthems_id, mp4_name, out_path, "video/mp4")
     log["drive_file_id"] = up["id"]
     log["drive_file_name"] = up.get("name")
     log["youtube_uploaded"] = False
@@ -1945,7 +1975,10 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
     # so the next run re-renders and retries the upload (01.12: the
     # Germany anthem was about to be marked done despite a failed
     # YouTube upload, which would have silently dropped it)
-    err = str(log.get("youtube_error") or "")
+    # 08.12.2026 fix: a SUCCESSFUL upload is marked done even when the
+    # post-upload live verify failed (quotaExceeded etc.) - otherwise every
+    # scan re-uploaded the same anthem (8x Indonesia duplicates).
+    err = "" if log.get("youtube_uploaded") else str(log.get("youtube_error") or "")
     if err:
         log["queue_note"] = ("not marked done: upload failed — "
                              "next run retries (%s)" % err[:140])
