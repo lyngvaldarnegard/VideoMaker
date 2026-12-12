@@ -203,6 +203,72 @@ ANTHEM_RECIPES_FILE = "ANTHEM_RECIPES.json"
 ANTHEM_CATALOG_FILE = "ANTHEM_CATALOG.json"
 ANTHEM_LOG_PREFIX = "ANTHEM_RENDER - "
 
+# --------------------------------------------------------------- clip screen
+# Sigurd, 12.12.2026 (BINDING, chat): deterministic recipe-clip screening.
+# The 08-12.12 anthem videos contained wrong-country footage (European
+# Ferris wheel + cruise ship in Morocco, Seoul clips in Bangladesh, a
+# Paris clip and a 3D USA render recycled across many countries) because
+# the worker trusted the AI recipe's "frame_check" verdicts, which were
+# fabricated. From now on NOTHING is rendered from a recipe without
+# passing this screen; a recipe with fewer than 10 CLEAN clips fails the
+# item (qc_failures) instead of rendering defective footage.
+CLIP_SCREEN_RENDER_USER_RE = r"blender|3d|render|cgi|octane|unreal|animate"
+CLIP_SCREEN_RENDER_NOTE_RE = r"\b(3d|render|cgi|animation|animated|digital)\b"
+
+
+def _screen_recipe_clips(country, clips, block_ids):
+    """Deterministic screen of AI-recipe clips against the target country.
+
+    A clip is CLEAN only if all of these hold:
+      - its id is not in the RENDER_CLIPS.json blocklist (block_ids)
+      - its uploader name does not look like a 3D/CGI account
+      - its note does not describe a render/animation
+      - its note mentions no place owned by another country
+      - it HAS a note at all (unverifiable footage is not clean)
+    Returns {"ok": bool, "clean": n, "faults": [...]}.
+    """
+    import re
+    from worker.rendering.clip_places import PLACES
+    country = str(country or "").strip().lower()
+    faults = []
+    clean = 0
+    for i, rc in enumerate(clips or []):
+        cid = rc.get("id")
+        user = str(rc.get("user") or "").lower()
+        note = str(rc.get("note") or "").lower()
+        where = ["clip#%s" % cid]
+        if cid is not None and cid in (block_ids or set()):
+            faults.append("%s: blocklisted render clip" % where)
+            continue
+        if re.search(CLIP_SCREEN_RENDER_USER_RE, user):
+            faults.append("%s: render-suspect uploader '%s'" % (where, user))
+            continue
+        if not note:
+            faults.append("%s: NO note - clip unverifiable, rejected" % where)
+            continue
+        if re.search(CLIP_SCREEN_RENDER_NOTE_RE, note):
+            faults.append("%s: render/animation note '%s'" % (where, note[:60]))
+            continue
+        foreign = None
+        for token, owner in PLACES.items():
+            if (re.search(r"(?<!\w)" + re.escape(token) + r"(?!\w)", note)
+                    and str(owner).strip().lower() != country):
+                foreign = (token, owner)
+                break
+        if foreign:
+            faults.append("%s: foreign place '%s' belongs to %s, not %s"
+                          % (where, foreign[0].strip(), foreign[1], country))
+            continue
+        clean += 1
+    return {"ok": clean >= 10, "clean": clean,
+            "n_clips": len(clips or []), "faults": faults}
+
+
+CLIP_SCREEN_MIN_CLEAN = 10
+
+# ---------------------------------------------------------- /end clip screen
+
+
 # Curated catalog entries (Sigurd, 02.12.2026): these countries' Wikidata
 # anthem items carry no P51 audio, so the SPARQL catalog skipped them
 # entirely — China (#2 by GDP) never rendered. Verified recordings on
@@ -1369,6 +1435,8 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
             if (item["key"] in done or item["key"] in skip
                     or item["key"] in _scheduled_keys):
                 continue
+            if (queue.get("pending_review") or {}).get(item["key"]):
+                continue  # rendered, held for visual review (12.12 BINDING)
             if _qc_blocked(queue, item["key"]):
                 continue  # AI QC rejected this item repeatedly; blocked
             if not _item_eligible(item):
@@ -1400,6 +1468,49 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
             target["audio_file"] = recipe["audio_file"]
     except Exception:
         recipe = None
+
+    # Sigurd, 12.12.2026 (BINDING, chat): screen the recipe clips BEFORE any
+    # render work. Wrong-country footage must never render again. A recipe
+    # with <10 clean clips fails the item into qc_failures (no retry loop).
+    if recipe and recipe.get("clips") and not test_seconds:
+        _bl_ids = set()
+        try:
+            _bl, _bl_fid = _read_or_create(
+                drive, anthems_id, "RENDER_CLIPS.json", {})
+
+            def _collect_ids(o, acc):
+                if isinstance(o, list):
+                    for x in o:
+                        _collect_ids(x, acc)
+                elif isinstance(o, dict):
+                    for k, v in o.items():
+                        if k == "id" and isinstance(v, (int, str)):
+                            acc.add(v)
+                        else:
+                            _collect_ids(v, acc)
+            _collect_ids(_bl, _bl_ids)
+        except Exception:
+            pass
+        screen = _screen_recipe_clips(
+            country_name, recipe["clips"], _bl_ids)
+        if not screen["ok"]:
+            fails = queue.setdefault("qc_failures", {})
+            fails[target["key"]] = {
+                "count": _qc_failure_count(queue, target["key"]) + 1,
+                "last": _oslo_now().isoformat(),
+                "reason": "clip screen: %d/%d clean - %s" % (
+                    screen["clean"], screen["n_clips"],
+                    "; ".join(screen["faults"][:6])),
+            }
+            _write_json(drive, anthems_id, ANTHEM_QUEUE_FILE, queue, queue_fid)
+            return {"skipped": True,
+                    "reason": "recipe clip screen FAILED: %d/%d clean clips "
+                              "(need >= %d) - %s" % (
+                                  screen["clean"], screen["n_clips"],
+                                  CLIP_SCREEN_MIN_CLEAN,
+                                  "; ".join(screen["faults"][:6])),
+                    "country": country_name, "key": target["key"],
+                    "clip_screen": screen}
 
     # Sigurd, 05.12.2026 (chat): recipe "audio_files" = SEVERAL audio
     # tracks played AT THE SAME TIME (mixed in the audio stage below).
@@ -1886,10 +1997,41 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
     log["drive_file_name"] = up.get("name")
     log["youtube_uploaded"] = False
 
-    # Sigurd, chat 02.12.2026 (evening): the pending_review hold is REMOVED.
-    # No review step before upload — the deterministic self_check above gates
-    # the upload. One video per anthem: upload -> schedule slot -> queue done,
-    # so a scan can never re-render and re-hold the same key in a loop.
+    # Sigurd, 12.12.2026 (BINDING, chat): NO video is uploaded to YouTube
+    # without a REAL visual review. The 02.12 "hold removed" shortcut let
+    # 50+ defective videos reach the channel. The hold is REINSTATED and
+    # is not optional: after the render, 12 evenly spaced frames are
+    # dumped to Drive (ANTHEM_QC - <title> - NN.jpg), the key is written
+    # to pending_review + done, and this worker STOPS. The 2-hourly
+    # automation run (Vibe, native vision, NO paid API) reviews the frames;
+    # only review[key]="ok" lets review_upload publish it. A rejected key
+    # goes to qc_failures and is dropped.
+    if not test_seconds:
+        try:
+            _nframes = _dump_qc_frames(
+                drive, anthems_id, out_path, target["title"],
+                float(log.get("rendered_seconds") or 0), workdir, n=12)
+        except Exception as exc:  # noqa: BLE001 - hold is mandatory
+            return {"skipped": True,
+                    "reason": "QC frame dump failed - video HELD, not "
+                              "uploaded: %s" % exc,
+                    "country": country_name, "key": target["key"]}
+        log["held_for_review"] = True
+        log["qc_frame_count"] = _nframes
+        log_file = drive.upload_json(
+            anthems_id, ANTHEM_LOG_PREFIX + target["title"] + ".json", log)
+        log["render_log_id"] = log_file["id"]
+        queue.setdefault("pending_review", {})[target["key"]] = {
+            "drive_file_id": log.get("drive_file_id"),
+            "render_log_id": log_file["id"],
+            "title": target["title"],
+            "country": country_name,
+            "qc_frames": _nframes,
+            "held": _oslo_now().isoformat(),
+        }
+        queue.setdefault("done", {})[target["key"]] = _oslo_today()
+        _write_json(drive, anthems_id, ANTHEM_QUEUE_FILE, queue, queue_fid)
+        return log
 
     if youtube_client.credentials_available():
         if float(audio_seconds or 0) > MAX_YT_UPLOAD_SECONDS:
@@ -2035,8 +2177,32 @@ def _selftest_impl():
         except Exception as exc:  # noqa: BLE001 - selftest stays green
             ai_qc_report["live_vision_qc"] = {"error": str(exc)[:200]}
 
+    # Sigurd, 12.12.2026 (BINDING): selftest PROVES the deterministic clip
+    # screen works - it must reject wrong-country/render clips and pass
+    # clean ones, or the selftest fails loudly.
+    _bad = _screen_recipe_clips("Morocco", [
+        {"id": 18386, "user": "stockfootage",
+         "note": "eiffel tower paris france at night"},
+        {"id": 3713, "user": "cruise",
+         "note": "hong kong cruise ship harbour aerial"},
+        {"id": 9999, "user": "blenderking",
+         "note": "flag waving loop"},
+    ], {1510})
+    _good = _screen_recipe_clips("Morocco", [
+        {"id": 100 + i, "user": "filmmaker%d" % i,
+         "note": "casablanca hassan ii mosque morocco"}
+        for i in range(12)], set())
+    clip_screen_selftest = {
+        "rejects_bad_recipe": (not _bad["ok"]) and len(_bad["faults"]) == 3,
+        "passes_clean_recipe": _good["ok"] and _good["clean"] == 12,
+    }
+    if not all(clip_screen_selftest.values()):
+        raise RuntimeError(
+            "clip screen selftest FAILED: %s" % clip_screen_selftest)
+
     return {
         "ffmpeg": "ok",
+        "clip_screen": clip_screen_selftest,
         "footage": "ok",
         "mp4_bytes": os.path.getsize(out),
         "mp4_duration_seconds": duration,
@@ -2298,13 +2464,17 @@ def _anthem_queue_pending_impl(root_folder_id):
     anthems_id = _ensure_child_folder(drive, root_folder_id, ANTHEM_FOLDER_NAME)
     queue, _fid = _read_or_create(drive, anthems_id, ANTHEM_QUEUE_FILE, {})
     done = set((queue.get("done") or {}).keys())
+    pending = set((queue.get("pending_review") or {}).keys())
     catalog = _load_anthem_catalog(drive, anthems_id)
     anthems, songs = _queue_items(catalog)
     order = _anthem_queue_order(anthems, songs)
     # only items eligible today count (target-dated ones wait for
-    # their window, e.g. Bastille Day, and must not defer albums)
+    # their window, e.g. Bastille Day, and must not defer albums);
+    # keys held for visual review count as filled (12.12 BINDING) so
+    # the buffer never over-renders while reviews are pending.
     return sum(1 for item in order
-               if item["key"] not in done and _item_eligible(item)
+               if item["key"] not in done and item["key"] not in pending
+               and _item_eligible(item)
                and not _qc_blocked(queue, item["key"]))
 
 
