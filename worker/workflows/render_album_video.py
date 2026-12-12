@@ -216,7 +216,7 @@ CLIP_SCREEN_RENDER_USER_RE = r"blender|3d|render|cgi|octane|unreal|animate"
 CLIP_SCREEN_RENDER_NOTE_RE = r"\b(3d|render|cgi|animation|animated|digital)\b"
 
 
-def _screen_recipe_clips(country, clips, block_ids):
+def _screen_recipe_clips(country, clips, block_ids, footage_fallback=False):
     """Deterministic screen of AI-recipe clips against the target country.
 
     A clip is CLEAN only if all of these hold:
@@ -225,15 +225,34 @@ def _screen_recipe_clips(country, clips, block_ids):
       - its note does not describe a render/animation
       - its note mentions no place owned by another country
       - it HAS a note at all (unverifiable footage is not clean)
+
+    12.12.2026 (BINDING, chat: «the exact same clip being used several
+    times»): DUPLICATE rules are also enforced, on top of the per-clip
+    screen. Rule 16: the exact (id,start) segment may never appear twice,
+    not even for footage_fallback recipes. Rule 17: one source clip id may
+    be used at most twice, and never in adjacent segments, UNLESS the
+    recipe is explicitly flagged "footage_fallback": true (the
+    little-footage case). Any duplicate violation hard-fails the recipe
+    (ok=False) even when enough clips are otherwise clean.
     Returns {"ok": bool, "clean": n, "faults": [...]}.
     """
     import re
     from worker.rendering.clip_places import PLACES
+
+    def _clip_key(rc):
+        """Clip identity for the duplicate rules: Pixabay recipes use
+        "id", Commons recipes use "file"/"url" (12.12: the Daloy and
+        Angola duplicates hid behind missing "id" keys)."""
+        cid = rc.get("id")
+        if cid is None:
+            cid = rc.get("file") or rc.get("url")
+        return cid
+
     country = str(country or "").strip().lower()
     faults = []
     clean = 0
     for i, rc in enumerate(clips or []):
-        cid = rc.get("id")
+        cid = _clip_key(rc)
         user = str(rc.get("user") or "").lower()
         note = str(rc.get("note") or "").lower()
         where = ["clip#%s" % cid]
@@ -260,7 +279,42 @@ def _screen_recipe_clips(country, clips, block_ids):
                           % (where, foreign[0].strip(), foreign[1], country))
             continue
         clean += 1
-    return {"ok": clean >= 10, "clean": clean,
+
+    # 12.12.2026 duplicate rules (rule 16/17, see docstring). These are
+    # HARD fails: a recipe with duplicate segments never renders, even if
+    # the per-clip screen found enough clean footage. Ordinary per-clip
+    # faults keep the old "<10 clean fails" bar.
+    dup_faults = []
+    id_counts = {}
+    segment_counts = {}
+    for rc in clips or []:
+        cid = _clip_key(rc)
+        if cid is None:
+            continue
+        id_counts[cid] = id_counts.get(cid, 0) + 1
+        pk = (cid, rc.get("start"))
+        segment_counts[pk] = segment_counts.get(pk, 0) + 1
+    for cid, n in id_counts.items():
+        if n > 2 and not footage_fallback:
+            dup_faults.append("clip#%s: same source clip used %dx - rule "
+                              "17 violation (max 2 uses unless "
+                              "footage_fallback)" % (cid, n))
+    for (cid, st), n in segment_counts.items():
+        if n > 1:
+            dup_faults.append("clip#%s: exact duplicate segment (id,start)"
+                              "=(%s,%s) x%d - rule 16 violation"
+                              % (cid, cid, st, n))
+    if not footage_fallback:
+        prev = None
+        for i, rc in enumerate(clips or []):
+            cid = _clip_key(rc)
+            if cid is not None and i > 0 and cid == prev:
+                dup_faults.append("clip#%s: adjacent segments from the "
+                                  "same source clip - rule 17 violation "
+                                  "(needs footage_fallback)" % cid)
+            prev = cid
+    faults.extend(dup_faults)
+    return {"ok": clean >= 10 and not dup_faults, "clean": clean,
             "n_clips": len(clips or []), "faults": faults}
 
 
@@ -905,6 +959,36 @@ def _write_json(drive, folder_id, name, obj, file_id=None):
     return drive.upload_json(folder_id, name, obj)["id"]
 
 
+def _queue_write(drive, folder_id, queue, queue_fid, updates=(), deletes=()):
+    """12.12.2026 clobber fix (Sigurd chat: «fix it so it works as I want»).
+
+    ANTHEM_QUEUE.json is one Drive file shared by concurrent runs and
+    chat-side edits. Writing the whole in-memory copy wipes every edit
+    made after this run first read the queue (12.12 evidence: the scan's
+    19:43Z Brazil write erased the review=ok verdicts for
+    Slovakia/Kenya/Bulgaria written ~18:25Z). So EVERY queue write now
+    re-reads the queue FRESH from Drive immediately before writing,
+    applies ONLY this item's narrow mutations, and writes that.
+    updates = [(section, key, value)]; deletes = [(section, key)].
+    """
+    fresh, fresh_fid = _read_or_create(drive, folder_id,
+                                       ANTHEM_QUEUE_FILE, {})
+    if not isinstance(fresh, dict) or not fresh:
+        fresh, fresh_fid = queue, queue_fid
+    for section, key, value in updates or ():
+        base = fresh.get(section)
+        if not isinstance(base, dict):
+            base = {}
+            fresh[section] = base
+        base[key] = value
+    for section, key in deletes or ():
+        base = fresh.get(section)
+        if isinstance(base, dict):
+            base.pop(key, None)
+    return _write_json(drive, folder_id, ANTHEM_QUEUE_FILE, fresh,
+                       fresh_fid or queue_fid)
+
+
 def _ensure_child_folder(drive, parent_id, name):
     children = drive.list_children(parent_id)
     existing = _by_name(children, name)
@@ -1492,7 +1576,8 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
         except Exception:
             pass
         screen = _screen_recipe_clips(
-            country_name, recipe["clips"], _bl_ids)
+            country_name, recipe["clips"], _bl_ids,
+            footage_fallback=bool(recipe.get("footage_fallback")))
         if not screen["ok"]:
             fails = queue.setdefault("qc_failures", {})
             fails[target["key"]] = {
@@ -1502,7 +1587,9 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                     screen["clean"], screen["n_clips"],
                     "; ".join(screen["faults"][:6])),
             }
-            _write_json(drive, anthems_id, ANTHEM_QUEUE_FILE, queue, queue_fid)
+            _queue_write(drive, anthems_id, queue, queue_fid,
+                         updates=[("qc_failures", target["key"],
+                                   fails[target["key"]])])
             return {"skipped": True,
                     "reason": "recipe clip screen FAILED: %d/%d clean clips "
                               "(need >= %d) - %s" % (
@@ -1899,7 +1986,9 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
                 "last": _oslo_now().isoformat(),
                 "attempts": qc_attempts[-3:],
             }
-            _write_json(drive, anthems_id, ANTHEM_QUEUE_FILE, queue, queue_fid)
+            _queue_write(drive, anthems_id, queue, queue_fid,
+                         updates=[("qc_failures", target["key"],
+                                   fails[target["key"]])])
             return {
                 "skipped": True,
                 "reason": "AI QC rejected all %d attempt(s): %s" % (
@@ -2030,7 +2119,10 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
             "held": _oslo_now().isoformat(),
         }
         queue.setdefault("done", {})[target["key"]] = _oslo_today()
-        _write_json(drive, anthems_id, ANTHEM_QUEUE_FILE, queue, queue_fid)
+        _queue_write(drive, anthems_id, queue, queue_fid,
+                     updates=[("pending_review", target["key"],
+                               queue["pending_review"][target["key"]]),
+                              ("done", target["key"], _oslo_today())])
         return log
 
     if youtube_client.credentials_available():
@@ -2128,7 +2220,8 @@ def _anthem_impl(root_folder_id, country, test_seconds, progress=None,
 
     queue["done"] = done
     queue["done"][target["key"]] = _oslo_today()
-    _write_json(drive, anthems_id, ANTHEM_QUEUE_FILE, queue, queue_fid)
+    _queue_write(drive, anthems_id, queue, queue_fid,
+                 updates=[("done", target["key"], _oslo_today())])
     return log
 
 
@@ -2192,9 +2285,42 @@ def _selftest_impl():
         {"id": 100 + i, "user": "filmmaker%d" % i,
          "note": "casablanca hassan ii mosque morocco"}
         for i in range(12)], set())
+    # 12.12.2026 (BINDING): duplicate-clip rules are proven too - exact
+    # (id,start) repeats, >2 uses of one id and adjacent same-id segments
+    # hard-fail a recipe; the "footage_fallback" flag lifts the rule-17
+    # limits (but never the rule-16 exact-repeat ban).
+    _dupe = _screen_recipe_clips("Morocco", [
+        {"id": 100 + i, "user": "filmmaker%d" % i,
+         "note": "casablanca hassan ii mosque morocco"}
+        for i in range(12)] + [
+        {"id": 102, "start": 5, "user": "filmmaker2",
+         "note": "casablanca hassan ii mosque morocco"},
+        {"id": 102, "start": 5, "user": "filmmaker2",
+         "note": "casablanca hassan ii mosque morocco"},
+        {"id": 100, "start": 0, "user": "filmmaker0",
+         "note": "casablanca hassan ii mosque morocco"},
+        {"id": 100, "start": 10, "user": "filmmaker0",
+         "note": "casablanca hassan ii mosque morocco"},
+        {"id": 100, "start": 20, "user": "filmmaker0",
+         "note": "casablanca hassan ii mosque morocco"}], set())
+    _fb_clips = ([{"id": 100, "start": s, "user": "fb%d" % s,
+                   "note": "casablanca hassan ii mosque morocco"}
+                  for s in (0, 10, 20)] +
+                 [{"id": 200 + i, "start": 0, "user": "fbu%d" % i,
+                   "note": "casablanca hassan ii mosque morocco"}
+                  for i in range(9)])
+    _fb_no = _screen_recipe_clips("Morocco", _fb_clips, set())
+    _fb_yes = _screen_recipe_clips("Morocco", _fb_clips, set(),
+                                   footage_fallback=True)
     clip_screen_selftest = {
         "rejects_bad_recipe": (not _bad["ok"]) and len(_bad["faults"]) == 3,
         "passes_clean_recipe": _good["ok"] and _good["clean"] == 12,
+        "rejects_duplicate_clips": (
+            (not _dupe["ok"])
+            and any("rule 16" in f for f in _dupe["faults"])
+            and any("rule 17" in f for f in _dupe["faults"])),
+        "fallback_allows_rule17_reuse": (
+            (not _fb_no["ok"]) and _fb_yes["ok"]),
     }
     if not all(clip_screen_selftest.values()):
         raise RuntimeError(
@@ -2534,7 +2660,9 @@ def _review_upload_impl(root_folder_id):
             pending.pop(key)
             results["rejected_dropped"].append(key)
     if results["rejected_dropped"]:
-        _write_json(drive, anthems_id, ANTHEM_QUEUE_FILE, queue, queue_fid)
+        _queue_write(drive, anthems_id, queue, queue_fid,
+                     deletes=[("pending_review", k)
+                              for k in results["rejected_dropped"]])
     if not youtube_client.credentials_available():
         results["youtube_credentials"] = False
         return results
@@ -2595,7 +2723,9 @@ def _review_upload_impl(root_folder_id):
         queue.setdefault("done", {})[key] = _oslo_today()
         pending.pop(key, None)
         review.pop(key, None)
-        _write_json(drive, anthems_id, ANTHEM_QUEUE_FILE, queue, queue_fid)
+        _queue_write(drive, anthems_id, queue, queue_fid,
+                     updates=[("done", key, _oslo_today())],
+                     deletes=[("pending_review", key), ("review", key)])
         results["uploaded"].append(
             {"key": key, "video_id": vid, "publish_at": slot})
     return results
