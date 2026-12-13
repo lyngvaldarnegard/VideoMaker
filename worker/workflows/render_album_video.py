@@ -804,10 +804,31 @@ def _read_schedule_live(drive, anthems_id):
         up = youtube_client.YouTubeUploader()
         vids = up.list_scheduled_videos()
         live_ids = {v.get("video_id") for v in vids}
-        entries = [e for e in (sched.get("entries") or [])
-                   if e.get("youtube_video_id") in live_ids]
-        if len(entries) != len(sched.get("entries") or []):
-            sched["entries"] = entries
+        base = "https://www.googleapis.com/youtube/v3"
+        kept, dropped = [], []
+        for e in (sched.get("entries") or []):
+            vid = e.get("youtube_video_id")
+            if not vid or vid in live_ids:
+                kept.append(e)
+                continue
+            # 13.12.2026 fix (To-Do entry 34, bug 2): the uploads-playlist
+            # route can miss live private-scheduled videos (videos.list
+            # visibility/scope mismatch), which wrongly culled their
+            # SCHEDULE.json entries (Netherlands ftbQTh9UGwA dropped
+            # twice on 13.12). Verify each id directly with videos.list:
+            # KEEP the entry when the video exists; drop only when the
+            # API definitively returns no such video.
+            try:
+                chk = up._full_call("GET", base + "/videos",
+                                    params={"part": "status", "id": vid})
+                if chk.get("items"):
+                    kept.append(e)
+                else:
+                    dropped.append(e)
+            except Exception:
+                kept.append(e)  # on any API error, keep (graceful degrade)
+        if dropped:
+            sched["entries"] = kept
             _write_json(drive, anthems_id, SCHEDULE_FILE, sched, fid)
         return sched, fid, None
     except Exception as exc:
@@ -2751,12 +2772,30 @@ class RenderAlbumVideo:
             )
 
         if params.mode == "review_upload":
-            return await review_upload_activity(params.root_folder_id)
+            # 13.12.2026 fix (To-Do entry 34, bug 1): review_upload takes
+            # the same scan_lock as a scan, so a scheduled scan starting
+            # on the hour cannot run it concurrently and upload the same
+            # render twice (13.12 Cuba duplicate b8WEXrvih9o).
+            lock = await scan_lock_activity(params.root_folder_id)
+            if not lock.get("acquired"):
+                return {"scan_lock": "held by another execution; review_upload skipped"}
+            try:
+                return await review_upload_activity(params.root_folder_id)
+            finally:
+                await scan_unlock_activity(params.root_folder_id)
 
         if params.mode == "reschedule":
             return await reschedule_activity(params.root_folder_id)
 
         # scan (Sigurd, 02.12: publish reviewed items first, then refill)
+        # 13.12.2026 fix (To-Do entry 34, bug 1): the scan takes the
+        # scan_lock BEFORE review_upload and holds it for the whole run,
+        # so a scheduled scan can never race a manual review_upload or
+        # another scan (13.12 Cuba double-upload). The stale-lock TTL
+        # covers a crashed scan.
+        lock = await scan_lock_activity(params.root_folder_id)
+        if not lock.get("acquired"):
+            return {"scan_lock": "held by another execution; scan skipped"}
         review_res = await review_upload_activity(params.root_folder_id)
         found = await scan_activity(params.root_folder_id)
         results = {
@@ -2800,43 +2839,41 @@ class RenderAlbumVideo:
         # footage, rate-limit) stop after 3 consecutive skips.
         # 07.12.2026 fix: never let two scans render at once — parallel
         # ffmpeg 1080p encodes OOM the container (rc=-9 SIGKILL mid-encode,
-        # seen 07.12 11:29/11:30 when two scans overlapped). Drive lock.
-        lock = await scan_lock_activity(params.root_folder_id)
+        # seen 07.12 11:29/11:30 when two scans overlapped). Drive lock is
+        # already held from the top of the scan (13.12 bug-1 fix).
         refill = []
         skip_keys = []
         failures = 0
         successes = 0
-        if not lock.get("acquired"):
-            results["scan_lock"] = "held by another scan; refill skipped"
-        else:
-            while successes < MAX_SCHEDULED_RENDERS_PER_RUN and failures < 3:
-                status = await buffer_status_activity(params.root_folder_id)
-                results["buffer"] = {
-                    "scheduled_future": status["scheduled_future"],
-                    "missing": status["missing"],
-                    "target_days": status["target_days"],
-                }
-                if status["missing"] <= 0 or not status["next_slot"]:
-                    break
-                res = await anthem_activity(
-                    params.root_folder_id, "", 0, status["next_slot"],
-                    skip_keys=skip_keys or None,
-                )
-                refill.append(res)
-                if res.get("skipped"):
-                    failures += 1
-                    if res.get("key"):
-                        skip_keys.append(res["key"])
-                    continue
-                failures = 0
-                successes += 1
-                # stop the refill when YouTube throttles us (daily quota or
-                # the unverified-account upload limit); the next scan retries
-                yerr = str(res.get("youtube_error") or "").lower()
-                if "quota" in yerr or "uploadlimit" in yerr:
-                    break
-            await scan_unlock_activity(params.root_folder_id)
+        while successes < MAX_SCHEDULED_RENDERS_PER_RUN and failures < 3:
+            status = await buffer_status_activity(params.root_folder_id)
+            results["buffer"] = {
+                "scheduled_future": status["scheduled_future"],
+                "missing": status["missing"],
+                "target_days": status["target_days"],
+            }
+            if status["missing"] <= 0 or not status["next_slot"]:
+                break
+            res = await anthem_activity(
+                params.root_folder_id, "", 0, status["next_slot"],
+                skip_keys=skip_keys or None,
+            )
+            refill.append(res)
+            if res.get("skipped"):
+                failures += 1
+                if res.get("key"):
+                    skip_keys.append(res["key"])
+                continue
+            failures = 0
+            successes += 1
+            # stop the refill when YouTube throttles us (daily quota or
+            # the unverified-account upload limit); the next scan retries
+            yerr = str(res.get("youtube_error") or "").lower()
+            if "quota" in yerr or "uploadlimit" in yerr:
+                break
+        await scan_unlock_activity(params.root_folder_id)
         results["scheduled_refill"] = refill
         return results
+
 
 
